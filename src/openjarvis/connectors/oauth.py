@@ -246,15 +246,13 @@ def build_google_auth_url(
 
 
 def resolve_google_credentials(connector_path: str) -> str:
-    """Return the best available Google credentials file path.
-
-    Checks the connector-specific file first, then falls back to the
-    shared ``google.json``.  Returns *connector_path* if neither exists
-    (so ``is_connected()`` correctly returns ``False``).
-    """
-    if Path(connector_path).exists():
+    """Return the best available Google credentials key/path (OS keyring or disk)."""
+    if load_tokens(connector_path) is not None or Path(connector_path).exists():
         return connector_path
-    if Path(_SHARED_GOOGLE_CREDENTIALS_PATH).exists():
+    if (
+        load_tokens(_SHARED_GOOGLE_CREDENTIALS_PATH) is not None
+        or Path(_SHARED_GOOGLE_CREDENTIALS_PATH).exists()
+    ):
         return _SHARED_GOOGLE_CREDENTIALS_PATH
     return connector_path
 

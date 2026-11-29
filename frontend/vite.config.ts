@@ -15,6 +15,7 @@ const apiTarget = process.env.OPENJARVIS_VITE_PROXY_TARGET
 
 export default defineConfig({
   resolve: {
+    alias: [{ find: /^@tauri-apps\/.*/, replacement: '/src/lib/tauri-noop.ts' }],
     alias: {
       '@': path.resolve(import.meta.dirname, './src'),
     },

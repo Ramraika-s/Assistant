@@ -319,4 +319,14 @@ _DASHBOARD_JS = '\nfunction fmt(n) {\n  if (n >= 1e15) return (n / 1e15).toFixed
 @dashboard_router.get('/dashboard/app.js')
 async def serve_dashboard_js():
     from fastapi.responses import Response
-    return Response(content=_DASHBOARD_JS, media_type='application/javascript')
+    return Response(content=_DASHBOARD_AUTH_JS + _DASHBOARD_JS, media_type='application/javascript')
+
+_DASHBOARD_AUTH_JS = """
+const _ojOrigFetch = window.fetch.bind(window);
+window.fetch = (input, init = {}) => {
+  const k = localStorage.getItem("openjarvis_api_key") || "";
+  const headers = new Headers(init.headers || {});
+  if (k && !headers.has("Authorization")) headers.set("Authorization", "Bearer " + k);
+  return _ojOrigFetch(input, { ...init, headers });
+};
+"""
