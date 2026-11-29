@@ -134,3 +134,9 @@ oj-debug.*.json
 
 llama.cpp/*
 !llama.cpp/.gitkeep
+
+workspace/*
+!workspace/.gitkeep
+
+models/*
+!models/.gitkeep
