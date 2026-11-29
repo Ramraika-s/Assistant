@@ -132,4 +132,5 @@ minion_logs/
 *.oj-debug.json
 oj-debug.*.json
 
-llama.cpp
+llama.cpp/*
+!llama.cpp/.gitkeep
