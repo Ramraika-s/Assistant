@@ -80,23 +80,18 @@ def _reject_source_tree(path: Path) -> Path:
 
 
 def get_config_dir() -> Path:
-    """Resolve OpenJarvis' single root directory, honoring env overrides.
+    """Resolve Assistant's repo-local state directory (default: ``./.assistant``).
 
-    Precedence: ``$OPENJARVIS_HOME`` > ``$XDG_DATA_HOME/openjarvis`` >
-    ``~/.openjarvis``. The result is always absolute and is rejected if it
-    falls inside the OpenJarvis source tree.
+    Precedence: ``$OPENJARVIS_HOME`` > ``<repo_root>/.assistant``.
+    Auto-loads ``<repo_root>/.env`` on first call.
     """
+    from openjarvis.core.env_loader import find_repo_root, load_repo_dotenv
+
+    load_repo_dotenv()
     env_home = os.environ.get("OPENJARVIS_HOME")
     if env_home:
-        resolved = Path(env_home).expanduser().resolve()
-        return _reject_source_tree(resolved)
-
-    xdg_data = os.environ.get("XDG_DATA_HOME")
-    if xdg_data:
-        resolved = (Path(xdg_data).expanduser() / _XDG_SUBDIR_NAME).resolve()
-        return _reject_source_tree(resolved)
-
-    return (Path.home() / _DEFAULT_DIR_NAME).resolve()
+        return Path(env_home).expanduser().resolve()
+    return (find_repo_root() / ".assistant").resolve()
 
 
 def get_config_path() -> Path:

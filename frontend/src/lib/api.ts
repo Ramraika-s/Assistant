@@ -1264,3 +1264,41 @@ export async function setInferenceSource(
 export const stageInferenceSource = (
   src: InferenceSource & { apiKey?: string },
 ): Promise<void> => setInferenceSource(src, { pending: true });
+
+
+// Assistant v2: local llama.cpp context presets, multi-key NIM listing & /compact
+export async function fetchAssistantModels() {
+  const res = await fetch(`${getBaseUrl()}/v1/assistant/models`, { headers: authHeaders() });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+export async function selectAssistantModel(provider: 'llamacpp' | 'nim', model: string, contextPreset?: string) {
+  const res = await fetch(`${getBaseUrl()}/v1/assistant/model/select`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ provider, model, context_preset: contextPreset }),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+export async function setLocalContextPreset(provider: string, preset: string) {
+  const res = await fetch(`${getBaseUrl()}/v1/assistant/context`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ provider, preset }),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+export async function compactConversation(messages: Array<{ role: string; content: string }>, keepRecent = 4) {
+  const res = await fetch(`${getBaseUrl()}/v1/assistant/compact`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ messages, keep_recent: keepRecent }),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}

@@ -484,6 +484,15 @@ def create_app(
     app.include_router(upload_router)
     app.include_router(research_router)
     app.include_router(analytics_router)
+    from openjarvis.server.assistant_routes import router as assistant_router
+
+    app.include_router(assistant_router)
+
+    @app.on_event("shutdown")
+    async def _shutdown_llamacpp() -> None:
+        from openjarvis.engine.llamacpp_launcher import get_llamacpp_launcher
+
+        get_llamacpp_launcher().stop()
     include_all_routes(app)
 
     # Restore SendBlue channel bindings from database on startup

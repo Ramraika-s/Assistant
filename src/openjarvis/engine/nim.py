@@ -30,6 +30,43 @@ def _host_is_local(host: str) -> bool:
 
 
 @EngineRegistry.register("nim")
+
+def load_nim_model_keys() -> Dict[str, str]:
+    """Parse ``NIM_MODEL_KEYS`` JSON map from environment (model_id -> nvapi-...)."""
+    import json as _json
+    from openjarvis.core.env_loader import load_repo_dotenv
+
+    load_repo_dotenv()
+    raw = os.environ.get("NIM_MODEL_KEYS", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = _json.loads(raw)
+        if isinstance(parsed, dict):
+            return {
+                str(k).strip(): str(v).strip()
+                for k, v in parsed.items()
+                if str(k).strip() and str(v).strip()
+            }
+    except Exception:
+        logger.warning("Invalid JSON in NIM_MODEL_KEYS; ignoring")
+    return {}
+
+
+def list_configured_nim_models() -> List[str]:
+    """Return sorted NVIDIA NIM model IDs configured in ``NIM_MODEL_KEYS``."""
+    return sorted(load_nim_model_keys().keys())
+
+
+def resolve_nim_api_key(model: Optional[str] = None, fallback: Optional[str] = None) -> Optional[str]:
+    """Resolve per-model NVIDIA NIM API key, falling back to ``NIM_API_KEY``."""
+    keys = load_nim_model_keys()
+    if model and model in keys:
+        return keys[model]
+    env_key = os.environ.get("NIM_API_KEY", "").strip()
+    return fallback or env_key or None
+
+
 class NIMEngine(InferenceEngine):
     """NVIDIA NIM inference engine.
 
@@ -53,6 +90,8 @@ class NIMEngine(InferenceEngine):
         self._host = (host or env_host or self._default_host).rstrip("/")
         self.is_cloud = not _host_is_local(self._host)
 
+        from openjarvis.core.env_loader import load_repo_dotenv
+        load_repo_dotenv()
         api_key = os.environ.get("NIM_API_KEY", "")
         self._api_key = api_key if api_key else None
 
@@ -67,11 +106,12 @@ class NIMEngine(InferenceEngine):
             headers=headers,
         )
 
-    def _get_headers(self) -> Dict[str, str]:
+    def _get_headers(self, model: Optional[str] = None) -> Dict[str, str]:
         """Get headers for requests, including auth if configured."""
         headers = {}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        key = resolve_nim_api_key(model, fallback=self._api_key)
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
         return headers
 
     def generate(
@@ -95,7 +135,7 @@ class NIMEngine(InferenceEngine):
             payload["tool_choice"] = "auto"
         try:
             url = f"{self._api_prefix}/chat/completions"
-            resp = self._client.post(url, json=payload, headers=self._get_headers())
+            resp = self._client.post(url, json=payload, headers=self._get_headers(model))
             resp.raise_for_status()
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise EngineConnectionError(
@@ -169,7 +209,7 @@ class NIMEngine(InferenceEngine):
             async with httpx.AsyncClient(
                 base_url=self._host,
                 timeout=self._timeout,
-                headers=self._get_headers(),
+                headers=self._get_headers(model),
             ) as client:
                 async with client.stream("POST", url, json=payload) as resp:
                     resp.raise_for_status()
@@ -227,7 +267,7 @@ class NIMEngine(InferenceEngine):
             async with httpx.AsyncClient(
                 base_url=self._host,
                 timeout=self._timeout,
-                headers=self._get_headers(),
+                headers=self._get_headers(model),
             ) as client:
                 async with client.stream("POST", url, json=payload) as resp:
                     resp.raise_for_status()
@@ -268,6 +308,10 @@ class NIMEngine(InferenceEngine):
                     f"NIM engine at {self._host} returned {exc.response.status_code}"
                 ) from exc
             raise
+
+    def _headers_for_model(self, model: Optional[str] = None) -> Dict[str, str]:
+        key = resolve_nim_api_key(model, fallback=self._api_key)
+        return {"Authorization": f"Bearer {key}"} if key else {}
 
     def list_models(self) -> List[str]:
         try:

@@ -444,6 +444,24 @@ def chat(
         if cmd in ("/quit", "/exit", "/q"):
             console.print("[dim]Goodbye![/dim]")
             break
+        elif cmd == "/compact":
+            from openjarvis.server.assistant_routes import compact_messages
+
+            _raw_msgs = [{"role": getattr(m.role, "value", str(m.role)), "content": m.content} for m in history]
+            _res = compact_messages(_raw_msgs, keep_recent=4)
+            if _res.get("compacted"):
+                from openjarvis.core.types import Message as _Msg, Role as _Role
+
+                history.clear()
+                for _m in _res["messages"]:
+                    history.append(_Msg(role=_Role(_m["role"]), content=_m["content"]))
+                console.print(
+                    f"[dim]Compacted conversation: {_res['original_count']} -> {_res['new_count']} messages.[/dim]"
+                )
+            else:
+                console.print("[dim]Conversation is already compact.[/dim]")
+            continue
+
         elif cmd == "/clear":
             history = []
             if system_prompt:

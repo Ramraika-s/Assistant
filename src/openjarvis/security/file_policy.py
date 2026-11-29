@@ -41,6 +41,15 @@ DEFAULT_SENSITIVE_PATTERNS: frozenset[str] = frozenset(
 )
 
 
+def _is_blocked_by_sensitive_toml(path: str | Path) -> bool:
+    try:
+        from openjarvis.security.workspace_policy import get_workspace_policy
+
+        return get_workspace_policy().is_blocked_sensitive_path(Path(path)) is not None
+    except Exception:
+        return False
+
+
 def is_sensitive_file(path: Union[str, Path]) -> bool:
     """Return ``True`` if *path* matches a sensitive file pattern.
 
@@ -49,6 +58,8 @@ def is_sensitive_file(path: Union[str, Path]) -> bool:
     hiding a sensitive name anywhere in its chain.
     Uses the Rust implementation when available, falls back to Python.
     """
+    if _is_blocked_by_sensitive_toml(path):
+        return True
     try:
         from openjarvis._rust_bridge import get_rust_module
 

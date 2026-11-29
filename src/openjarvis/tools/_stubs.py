@@ -411,6 +411,109 @@ class ToolExecutor:
                     success=False,
                 )
 
+        # Dynamic model-aware WorkspaceAccessPolicy (per-chat grants + sensitive-paths.toml)
+        _ws_policy = None
+        _ws_is_cloud = bool(getattr(self, "_is_cloud_model", False))
+        _ws_chat_id = str(getattr(self, "_chat_id", "") or self._agent_id or "")
+        _ws_model = str(getattr(self, "_model_name", "") or "")
+        _ws_need_secret_scan = False
+        _ws_resolved_path = None
+        if tool_call.name in ("file_read", "file_write", "apply_patch", "shell_exec") and isinstance(params, dict):
+            from openjarvis.security.workspace_policy import get_workspace_policy
+
+            _ws_policy = get_workspace_policy()
+            if tool_call.name == "shell_exec":
+                _ev = _ws_policy.evaluate_host_shell(
+                    command=str(params.get("command", "")),
+                    is_cloud=_ws_is_cloud,
+                )
+                if not _ev.allowed and not _ev.needs_approval:
+                    _ws_policy.audit(
+                        chat_id=_ws_chat_id,
+                        model=_ws_model,
+                        is_cloud=_ws_is_cloud,
+                        tool=tool_call.name,
+                        target=str(params.get("command", "")),
+                        decision="hard_denied",
+                    )
+                    return ToolResult(tool_name=tool_call.name, content=_ev.reason, success=False)
+            else:
+                _path_key = "path" if "path" in params else ("file_path" if "file_path" in params else "")
+                _raw_p = str(params.get(_path_key) or "") if _path_key else ""
+                if _raw_p:
+                    _op = "read" if tool_call.name == "file_read" else "write"
+                    _ev = _ws_policy.evaluate_file_access(
+                        raw_path=_raw_p,
+                        op=_op,
+                        is_cloud=_ws_is_cloud,
+                        chat_id=_ws_chat_id,
+                    )
+                    _ws_resolved_path = _ev.resolved_path
+                    if _ws_resolved_path is not None:
+                        params[_path_key] = str(_ws_resolved_path)
+                    if not _ev.allowed and not _ev.needs_approval:
+                        _ws_policy.audit(
+                            chat_id=_ws_chat_id,
+                            model=_ws_model,
+                            is_cloud=_ws_is_cloud,
+                            tool=tool_call.name,
+                            target=str(_ev.resolved_path or _raw_p),
+                            decision="hard_denied",
+                        )
+                        return ToolResult(tool_name=tool_call.name, content=_ev.reason, success=False)
+                    if _ev.needs_approval:
+                        if not self._interactive or self._confirm_callback is None:
+                            _ws_policy.audit(
+                                chat_id=_ws_chat_id,
+                                model=_ws_model,
+                                is_cloud=_ws_is_cloud,
+                                tool=tool_call.name,
+                                target=str(_ev.resolved_path or _raw_p),
+                                decision="denied_no_callback",
+                            )
+                            return ToolResult(
+                                tool_name=tool_call.name,
+                                content=f"{_ev.reason} (requires explicit user permission)",
+                                success=False,
+                            )
+                        _dec = self._confirm_callback(_ev.reason)
+                        if _dec in ("approve_chat",):
+                            if _ev.resolved_path is not None:
+                                _ws_policy.record_chat_grant(_ws_chat_id, _ev.resolved_path, _op, _ws_is_cloud)
+                            _ws_policy.audit(
+                                chat_id=_ws_chat_id,
+                                model=_ws_model,
+                                is_cloud=_ws_is_cloud,
+                                tool=tool_call.name,
+                                target=str(_ev.resolved_path or _raw_p),
+                                decision="approve_chat",
+                            )
+                        elif _dec is True or _dec == "approve_once":
+                            _ws_policy.audit(
+                                chat_id=_ws_chat_id,
+                                model=_ws_model,
+                                is_cloud=_ws_is_cloud,
+                                tool=tool_call.name,
+                                target=str(_ev.resolved_path or _raw_p),
+                                decision="approve_once",
+                            )
+                        else:
+                            _ws_policy.audit(
+                                chat_id=_ws_chat_id,
+                                model=_ws_model,
+                                is_cloud=_ws_is_cloud,
+                                tool=tool_call.name,
+                                target=str(_ev.resolved_path or _raw_p),
+                                decision="deny",
+                            )
+                            return ToolResult(
+                                tool_name=tool_call.name,
+                                content=f"Permission denied by user: {_ev.reason}",
+                                success=False,
+                            )
+                        if _ws_is_cloud and _op == "read":
+                            _ws_need_secret_scan = True
+
         # Confirmation check for sensitive tools
         if tool.spec.requires_confirmation:
             if not self._interactive or self._confirm_callback is None:
@@ -569,6 +672,20 @@ class ToolExecutor:
                 },
             )
 
+        if _ws_need_secret_scan and _ws_policy is not None and _ws_resolved_path is not None and result.success:
+            _ok_secret, _checked = _ws_policy.check_cloud_read_secrets(
+                content=result.content,
+                path=_ws_resolved_path,
+                chat_id=_ws_chat_id,
+                model=_ws_model,
+                decision_callback=getattr(self, "_secret_decision_callback", None),
+            )
+            result = ToolResult(
+                tool_name=result.tool_name,
+                content=_checked,
+                success=_ok_secret,
+                metadata=result.metadata,
+            )
         return result
 
     @staticmethod

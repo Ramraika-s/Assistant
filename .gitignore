@@ -140,3 +140,6 @@ workspace/*
 
 models/*
 !models/.gitkeep
+
+# Repo-local Assistant state (keys, connectors, audit/trace DBs)
+.assistant/

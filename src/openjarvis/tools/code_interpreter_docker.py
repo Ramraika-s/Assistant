@@ -100,6 +100,13 @@ class DockerCodeInterpreterTool(BaseTool):
                 pids_limit=self._pids_limit,
                 read_only=True,
                 tmpfs={"/tmp": "size=64m,noexec,nosuid,nodev"},
+                volumes={
+                    _os.path.abspath(_os.environ.get("OPENJARVIS_WORKSPACE_DIR", "./workspace")): {
+                        "bind": "/workspace",
+                        "mode": "rw,Z",
+                    }
+                },
+                working_dir="/workspace",
                 stderr=True,
                 stdout=True,
             )

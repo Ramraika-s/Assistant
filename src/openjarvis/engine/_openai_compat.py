@@ -56,7 +56,11 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
         # Bearer auth for endpoints started with e.g. ``vllm serve --api-key``.
         # Setting it on the client covers generate/stream/stream_full/
         # list_models/health alike; ``None`` keeps requests header-free.
-        self._api_key = api_key or os.environ.get(f"{env_prefix}_API_KEY") or None
+        from openjarvis.core.env_loader import load_repo_dotenv
+
+        load_repo_dotenv()
+        _extra_key = os.environ.get("LLAMA_API_KEY") if getattr(self, "engine_id", "") == "llamacpp" else None
+        self._api_key = api_key or os.environ.get(f"{env_prefix}_API_KEY") or _extra_key or None
         headers = (
             {"Authorization": f"Bearer {self._api_key}"} if self._api_key else None
         )

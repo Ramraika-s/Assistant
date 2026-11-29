@@ -1,0 +1,37 @@
+# =============================================================================
+# Editable Hard-Blocked Sensitive Paths Policy (sensitive-paths.toml)
+#
+# Paths and filename globs listed here are ALWAYS blocked from file_read,
+# file_write, apply_patch, and shell_exec — for BOTH local and cloud models.
+# Edit this file anytime; changes take effect immediately without restart.
+# =============================================================================
+
+[blocked]
+# Directories (supports ~ expansion and repo-relative paths)
+dirs = [
+    "~/.ssh",
+    "~/.gnupg",
+    "~/.aws",
+    "~/.kube",
+    "~/.config/gh",
+    "./.assistant/connectors",
+    "./.assistant/server_api_key",
+    "/etc/shadow",
+    "/etc/gshadow",
+]
+
+# Filename globs blocked in any directory
+globs = [
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "id_rsa",
+    "id_rsa.*",
+    "id_ed25519",
+    "id_ed25519.*",
+    "credentials.*",
+    "server_api_key",
+]
