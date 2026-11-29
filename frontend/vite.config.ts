@@ -1,3 +1,4 @@
+/// <reference types="node" />
 import path from 'path';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
@@ -15,10 +16,10 @@ const apiTarget = process.env.OPENJARVIS_VITE_PROXY_TARGET
 
 export default defineConfig({
   resolve: {
-    alias: [{ find: /^@tauri-apps\/.*/, replacement: '/src/lib/tauri-noop.ts' }],
-    alias: {
-      '@': path.resolve(import.meta.dirname, './src'),
-    },
+    alias: [
+      { find: /^@tauri-apps\/.*/, replacement: path.resolve(import.meta.dirname, './src/lib/tauri-noop.ts') },
+      { find: '@', replacement: path.resolve(import.meta.dirname, './src') },
+    ],
   },
   plugins: [
     react(),

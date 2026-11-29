@@ -4,8 +4,9 @@ import { useAppStore } from '../lib/store';
 import {
   pullModel,
   deleteModel,
-  fetchModels,
+  fetchAllAvailableModels,
   preloadModel,
+  selectAssistantModel,
   isTauri,
   getCloudKeyStatus,
   saveCloudKey,
@@ -162,7 +163,11 @@ export function CommandPalette() {
       setModelLoading(true);
       addLogEntry({ timestamp: Date.now(), level: 'info', category: 'model', message: `Switching to ${modelId}...` });
       try {
-        await preloadModel(modelId, owner);
+        if (owner === 'llamacpp' || owner === 'nim') {
+          await selectAssistantModel(owner, modelId);
+        } else {
+          await preloadModel(modelId, owner);
+        }
         addLogEntry({ timestamp: Date.now(), level: 'info', category: 'model', message: `${modelId} loaded` });
       } catch (e: any) {
         addLogEntry({ timestamp: Date.now(), level: 'error', category: 'model', message: `Failed to load ${modelId}: ${e.message}` });
@@ -174,7 +179,7 @@ export function CommandPalette() {
 
   const refreshModels = async () => {
     try {
-      const m = await fetchModels();
+      const m = await fetchAllAvailableModels();
       setModels(m);
     } catch {}
   };

@@ -6,7 +6,7 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterator, Sequence
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import httpx
 
@@ -28,8 +28,6 @@ def _host_is_local(host: str) -> bool:
     """Return True when *host* points at this machine or the local network."""
     return endpoint_is_local_network(host)
 
-
-@EngineRegistry.register("nim")
 
 def load_nim_model_keys() -> Dict[str, str]:
     """Parse ``NIM_MODEL_KEYS`` JSON map from environment (model_id -> nvapi-...)."""
@@ -59,14 +57,24 @@ def list_configured_nim_models() -> List[str]:
 
 
 def resolve_nim_api_key(model: Optional[str] = None, fallback: Optional[str] = None) -> Optional[str]:
-    """Resolve per-model NVIDIA NIM API key, falling back to ``NIM_API_KEY``."""
+    """Resolve per-model NVIDIA NIM API key, falling back to ``NIM_API_KEY``.
+
+    When *model* is ``None`` (engine-level ``health()`` / ``list_models()`` probes)
+    and no global ``NIM_API_KEY`` is set, falls back to the first configured key in
+    ``NIM_MODEL_KEYS`` so per-model-only setups still pass discovery probes.
+    """
     keys = load_nim_model_keys()
     if model and model in keys:
         return keys[model]
     env_key = os.environ.get("NIM_API_KEY", "").strip()
-    return fallback or env_key or None
+    if fallback or env_key:
+        return fallback or env_key
+    if model is None and keys:
+        return next(iter(keys.values()))
+    return None
 
 
+@EngineRegistry.register("nim")
 class NIMEngine(InferenceEngine):
     """NVIDIA NIM inference engine.
 
@@ -86,12 +94,13 @@ class NIMEngine(InferenceEngine):
     is_cloud = True
 
     def __init__(self, host: str | None = None, *, timeout: float = 600.0) -> None:
+        from openjarvis.core.env_loader import load_repo_dotenv
+        load_repo_dotenv()
+
         env_host = os.environ.get("NIM_HOST")
         self._host = (host or env_host or self._default_host).rstrip("/")
         self.is_cloud = not _host_is_local(self._host)
 
-        from openjarvis.core.env_loader import load_repo_dotenv
-        load_repo_dotenv()
         api_key = os.environ.get("NIM_API_KEY", "")
         self._api_key = api_key if api_key else None
 
@@ -309,11 +318,12 @@ class NIMEngine(InferenceEngine):
                 ) from exc
             raise
 
-    def _headers_for_model(self, model: Optional[str] = None) -> Dict[str, str]:
-        key = resolve_nim_api_key(model, fallback=self._api_key)
-        return {"Authorization": f"Bearer {key}"} if key else {}
-
     def list_models(self) -> List[str]:
+        configured = list_configured_nim_models()
+        has_global_key = bool(self._api_key or os.environ.get("NIM_API_KEY", "").strip())
+        if self.is_cloud and configured and not has_global_key:
+            # Per-model key mode: only advertise models that have an nvapi-... key.
+            return configured
         try:
             resp = self._client.get(
                 f"{self._api_prefix}/models",
@@ -326,16 +336,25 @@ class NIMEngine(InferenceEngine):
             httpx.HTTPStatusError,
         ) as exc:
             logger.warning("Failed to list models from NIM at %s: %s", self._host, exc)
-            return []
+            return configured
         data = resp.json()
-        return [m["id"] for m in data.get("data", [])]
+        remote = [m["id"] for m in data.get("data", []) if "id" in m]
+        if not configured:
+            return remote
+        seen = set(configured)
+        return configured + [mid for mid in remote if mid not in seen]
 
     def health(self) -> bool:
+        headers = self._get_headers()
+        if self.is_cloud and not headers:
+            # Hosted NVIDIA NIM requires an API key; public /v1/models returns 200
+            # without auth, which would falsely mark NIM healthy when unconfigured.
+            return False
         try:
             resp = self._client.get(
                 f"{self._api_prefix}/health/ready",
                 timeout=2.0,
-                headers=self._get_headers(),
+                headers=headers,
             )
             if resp.status_code == 200:
                 return True
@@ -345,7 +364,7 @@ class NIMEngine(InferenceEngine):
             resp = self._client.get(
                 f"{self._api_prefix}/models",
                 timeout=2.0,
-                headers=self._get_headers(),
+                headers=headers,
             )
             return resp.status_code == 200
         except Exception as exc:

@@ -46,19 +46,22 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
         timeout: float = 600.0,
     ) -> None:
         import os
+        from openjarvis.core.env_loader import load_repo_dotenv
+
+        load_repo_dotenv()
 
         # Sanitize the engine id for env-var lookup ("openai-compat" ->
         # "OPENAI_COMPAT_..."); shells cannot set hyphenated variable names.
         env_prefix = self.engine_id.upper().replace("-", "_")
-        self._host = (
-            host or os.environ.get(f"{env_prefix}_HOST") or self._default_host
-        ).rstrip("/")
+        env_host = os.environ.get(f"{env_prefix}_HOST")
+        if not env_host and getattr(self, "engine_id", "") == "llamacpp":
+            llama_port = os.environ.get("LLAMA_PORT", "").strip()
+            if llama_port:
+                env_host = f"http://127.0.0.1:{llama_port}"
+        self._host = (host or env_host or self._default_host).rstrip("/")
         # Bearer auth for endpoints started with e.g. ``vllm serve --api-key``.
         # Setting it on the client covers generate/stream/stream_full/
         # list_models/health alike; ``None`` keeps requests header-free.
-        from openjarvis.core.env_loader import load_repo_dotenv
-
-        load_repo_dotenv()
         _extra_key = os.environ.get("LLAMA_API_KEY") if getattr(self, "engine_id", "") == "llamacpp" else None
         self._api_key = api_key or os.environ.get(f"{env_prefix}_API_KEY") or _extra_key or None
         headers = (

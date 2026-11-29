@@ -222,16 +222,55 @@ class LlamaCppLauncher:
                 ctx_size,
                 self._port,
             )
-            self._proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                env=self._safe_env(),
-            )
+            state_dir = self._root / ".assistant"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                if os.name == "posix":
+                    os.chmod(state_dir, 0o700)
+            except OSError:
+                pass
+            log_path = state_dir / "llama-server.log"
+            log_file = open(log_path, "ab")
+            try:
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=log_file,
+                    env=self._safe_env(),
+                )
+            finally:
+                log_file.close()
             self._active_model = model_path.name
             self._active_ctx = ctx_size
             self._start_reaper_locked()
-            return self.host_url
+            proc = self._proc
+
+        self._wait_until_ready(proc)
+        return self.host_url
+
+    def _wait_until_ready(self, proc: subprocess.Popen[bytes], timeout: float = 30.0) -> None:
+        """Poll ``llama-server`` ``/health`` until ready (200) or process exits."""
+        import urllib.error
+        import urllib.request
+
+        deadline = time.monotonic() + timeout
+        req = urllib.request.Request(f"{self.host_url}/health")
+        if self._api_key:
+            req.add_header("Authorization", f"Bearer {self._api_key}")
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                return
+            try:
+                with urllib.request.urlopen(req, timeout=1.0) as resp:
+                    if resp.status == 200:
+                        return
+            except urllib.error.HTTPError as exc:
+                # 503 = llama-server is still loading model weights into VRAM
+                if exc.code != 503:
+                    return
+            except Exception:
+                pass
+            time.sleep(0.25)
 
     def _start_reaper_locked(self) -> None:
         if self._reaper_thread is not None and self._reaper_thread.is_alive():

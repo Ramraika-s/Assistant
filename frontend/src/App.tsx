@@ -12,7 +12,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { SetupScreen } from './components/SetupScreen';
 import { Toaster } from './components/ui/sonner';
 import { useAppStore } from './lib/store';
-import { fetchModels, fetchServerInfo, fetchSavings, submitSavings, isTauri } from './lib/api';
+import { fetchAllAvailableModels, fetchServerInfo, fetchSavings, submitSavings, isTauri } from './lib/api';
 import { OptInModal } from './components/OptInModal';
 import { UpdateChecker } from './components/Desktop/UpdateChecker';
 import { track, hashId } from './lib/analytics';
@@ -70,23 +70,35 @@ export default function App() {
   useEffect(() => {
     if (!setupDone) return;
     let cancelled = false;
-    setModelsLoading(true);
-    fetchModels()
-      .then((m) => {
-        if (!cancelled) setModels(m);
-      })
-      // Preserve models already loaded by setup if this refresh fails.
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setModelsLoading(false);
-      });
-    return () => { cancelled = true; };
+    const loadModels = () => {
+      setModelsLoading(true);
+      fetchAllAvailableModels()
+        .then((m) => {
+          if (!cancelled) setModels(m);
+        })
+        // Preserve models already loaded by setup if this refresh fails.
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) setModelsLoading(false);
+        });
+    };
+    loadModels();
+    window.addEventListener('openjarvis-auth-updated', loadModels);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('openjarvis-auth-updated', loadModels);
+    };
   }, [setupDone, setModels, setModelsLoading]);
 
   // Fetch server info
   useEffect(() => {
     if (!setupDone) return;
-    fetchServerInfo().then(setServerInfo).catch(() => {});
+    const loadInfo = () => {
+      fetchServerInfo().then(setServerInfo).catch(() => {});
+    };
+    loadInfo();
+    window.addEventListener('openjarvis-auth-updated', loadInfo);
+    return () => window.removeEventListener('openjarvis-auth-updated', loadInfo);
   }, [setupDone, setServerInfo]);
 
   // Poll savings and optionally share to Supabase

@@ -67,20 +67,28 @@ async def list_assistant_models() -> Dict[str, Any]:
 
 
 @router.post("/model/select")
-async def select_assistant_model(body: ModelSelectRequest) -> Dict[str, Any]:
+async def select_assistant_model(body: ModelSelectRequest, request: Request) -> Dict[str, Any]:
     """Select a local GGUF model (lazy-starting llama-server) or cloud NIM model.
 
     Switching to cloud NIM leaves llama-server warm for its configured 10-minute
     idle window before the reaper frees GPU VRAM.
     """
+    import asyncio
+
     provider = body.provider.strip().lower()
     launcher = get_llamacpp_launcher()
 
     if provider == "llamacpp":
         try:
-            url = launcher.ensure_running(body.model, context_preset=body.context_preset)
+            url = await asyncio.to_thread(
+                launcher.ensure_running,
+                body.model,
+                context_preset=body.context_preset,
+            )
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if launcher.active_model:
+            request.app.state.model = launcher.active_model
         return {
             "provider": "llamacpp",
             "model": launcher.active_model,
@@ -92,6 +100,7 @@ async def select_assistant_model(body: ModelSelectRequest) -> Dict[str, Any]:
 
     if provider == "nim":
         # Do NOT kill llama-server immediately — leave it warm for the 10-min idle reaper
+        request.app.state.model = body.model
         return {
             "provider": "nim",
             "model": body.model,
@@ -199,6 +208,8 @@ async def compact_conversation(body: CompactRequest, request: Request) -> Dict[s
             model=model_name,
             max_tokens=512,
         )
+        if isinstance(resp, dict):
+            return str(resp.get("content") or "")
         return getattr(resp, "content", "") or ""
 
     return compact_messages(

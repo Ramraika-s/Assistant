@@ -8,6 +8,8 @@ import { shouldAutoplayFinishedReply, useTtsStore } from '../../lib/tts';
 import { stripThinkTags } from '../../lib/message-text';
 import { Sparkles, PanelRightOpen, PanelRightClose, Database, MessageSquare, X } from 'lucide-react';
 import { listConnectors } from '../../lib/connectors-api';
+import { ContextWindowSelector, type LocalContextPreset } from '../ContextWindowSelector';
+import { compactConversation, fetchAssistantModels, setLocalContextPreset } from '../../lib/api';
 
 function getGreeting(): string {
   const hour = new Date().getHours();
@@ -22,6 +24,9 @@ export function ChatArea() {
   const streamState = useAppStore((s) => s.streamState);
   const systemPanelOpen = useAppStore((s) => s.systemPanelOpen);
   const toggleSystemPanel = useAppStore((s) => s.toggleSystemPanel);
+  const selectedModel = useAppStore((s) => s.selectedModel);
+  const models = useAppStore((s) => s.models);
+  const [contextPreset, setContextPreset] = useState<LocalContextPreset>('medium');
   const navigate = useNavigate();
   const listRef = useRef<HTMLDivElement>(null);
   const shouldAutoScroll = useRef(true);
@@ -130,12 +135,60 @@ export function ChatArea() {
 
   const isEmpty = messages.length === 0 && !isCurrentChatStreaming;
 
+  const selectedOwner = models.find((m) => m.id === selectedModel)?.owned_by;
+  const isCloudModel = selectedOwner === 'nim' || selectedOwner === 'cloud' || (selectedModel?.includes('/') ?? false);
+
+  useEffect(() => {
+    fetchAssistantModels()
+      .then((res) => {
+        const p = res?.local?.context_preset;
+        if (p === 'low' || p === 'medium' || p === 'high' || p === 'extra_high') {
+          setContextPreset(p);
+        }
+      })
+      .catch(() => {});
+  }, [selectedModel]);
+
+  const handlePresetChange = async (next: LocalContextPreset) => {
+    await setLocalContextPreset(isCloudModel ? 'nim' : 'llamacpp', next);
+    setContextPreset(next);
+  };
+
+  const handleCompact = async () => {
+    if (messages.length < 2) return;
+    const res = await compactConversation(
+      messages.map((m) => ({ role: m.role, content: m.content })),
+      4,
+    );
+    if (res?.compacted && Array.isArray(res.messages)) {
+      useAppStore.setState({
+        messages: res.messages.map((m: { role: string; content: string }, idx: number) => ({
+          id: `compact-${Date.now()}-${idx}`,
+          role: m.role as 'system' | 'user' | 'assistant',
+          content: m.content,
+          timestamp: Date.now(),
+        })),
+      });
+    }
+  };
+
   const PanelIcon = systemPanelOpen ? PanelRightClose : PanelRightOpen;
 
   return (
     <div className="flex flex-col h-full">
       {/* Toggle bar */}
-      <div className="flex items-center justify-end px-3 py-1.5 shrink-0">
+      <div className="flex items-center justify-between px-3 py-1.5 shrink-0">
+        <div>
+          {selectedModel && (
+            <ContextWindowSelector
+              isCloudModel={isCloudModel}
+              preset={contextPreset}
+              onPresetChange={handlePresetChange}
+              onCompact={handleCompact}
+              disabled={isCurrentChatStreaming}
+            />
+          )}
+        </div>
         <button
           onClick={toggleSystemPanel}
           className="p-1.5 rounded-md transition-colors cursor-pointer"

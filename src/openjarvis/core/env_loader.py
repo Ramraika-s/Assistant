@@ -73,8 +73,11 @@ def load_repo_dotenv(repo_root: Optional[Path] = None, *, force: bool = False) -
         except OSError:
             pass
 
-    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
+    lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
         if not line or line.startswith("#"):
             continue
         if line.startswith("export "):
@@ -83,9 +86,28 @@ def load_repo_dotenv(repo_root: Optional[Path] = None, *, force: bool = False) -
             continue
         key, _, value = line.partition("=")
         key = key.strip()
+        val_stripped = value.strip()
+        if val_stripped and val_stripped[0] in ("'", '"'):
+            quote = val_stripped[0]
+            buf = val_stripped[1:]
+            if buf.endswith(quote) and not buf.endswith(f"\\{quote}"):
+                final_val = buf[:-1]
+            else:
+                parts = [buf]
+                while i < len(lines):
+                    next_line = lines[i]
+                    i += 1
+                    rstripped = next_line.rstrip()
+                    if rstripped.endswith(quote) and not rstripped.endswith(f"\\{quote}"):
+                        parts.append(rstripped[:-1])
+                        break
+                    parts.append(next_line)
+                final_val = "\n".join(parts)
+        else:
+            final_val = _strip_quotes(value)
         if not key or key in os.environ:
             continue
-        os.environ[key] = _strip_quotes(value)
+        os.environ[key] = final_val
 
     return env_path
 

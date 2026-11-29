@@ -65,7 +65,7 @@ const getSettingsApiUrl = (): string => {
       const parsed = JSON.parse(raw);
       if (parsed.apiUrl) return parsed.apiUrl.replace(/\/+$/, '');
     }
-  } catch {}
+  } catch { }
   return '';
 };
 
@@ -89,11 +89,26 @@ export const getApiKey = (): string => {
       const parsed = JSON.parse(raw);
       if (parsed.apiKey) return String(parsed.apiKey);
     }
-  } catch {}
+  } catch { }
   if (import.meta.env.VITE_OPENJARVIS_API_KEY) {
     return import.meta.env.VITE_OPENJARVIS_API_KEY as string;
   }
   return '';
+};
+
+export const setApiKey = (apiKey: string): void => {
+  try {
+    const raw = localStorage.getItem('openjarvis-settings');
+    const parsed = raw ? JSON.parse(raw) : {};
+    const trimmed = apiKey.trim();
+    if (trimmed) {
+      parsed.apiKey = trimmed;
+    } else {
+      delete parsed.apiKey;
+    }
+    localStorage.setItem('openjarvis-settings', JSON.stringify(parsed));
+    window.dispatchEvent(new Event('openjarvis-auth-updated'));
+  } catch { }
 };
 
 // Build request headers with the Bearer Authorization token when a local key
@@ -346,7 +361,7 @@ export async function fetchEnergy(): Promise<unknown> {
   if (isTauri()) {
     try {
       return await tauriInvoke('fetch_energy', { apiUrl: getBase() });
-    } catch {}
+    } catch { }
   }
   const res = await apiFetch(`/v1/telemetry/energy`);
   if (!res.ok) throw new Error(`Failed: ${res.status}`);
@@ -357,7 +372,7 @@ export async function fetchTelemetry(): Promise<unknown> {
   if (isTauri()) {
     try {
       return await tauriInvoke('fetch_telemetry', { apiUrl: getBase() });
-    } catch {}
+    } catch { }
   }
   const res = await apiFetch(`/v1/telemetry/stats`);
   if (!res.ok) throw new Error(`Failed: ${res.status}`);
@@ -368,7 +383,7 @@ export async function fetchTraces(limit: number = 50): Promise<unknown> {
   if (isTauri()) {
     try {
       return await tauriInvoke('fetch_traces', { apiUrl: getBase(), limit });
-    } catch {}
+    } catch { }
   }
   const res = await apiFetch(`/v1/traces?limit=${limit}`);
   if (!res.ok) throw new Error(`Failed: ${res.status}`);
@@ -1268,13 +1283,13 @@ export const stageInferenceSource = (
 
 // Assistant v2: local llama.cpp context presets, multi-key NIM listing & /compact
 export async function fetchAssistantModels() {
-  const res = await fetch(`${getBaseUrl()}/v1/assistant/models`, { headers: authHeaders() });
+  const res = await fetch(`${getBase()}/v1/assistant/models`, { headers: authHeaders() });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
 export async function selectAssistantModel(provider: 'llamacpp' | 'nim', model: string, contextPreset?: string) {
-  const res = await fetch(`${getBaseUrl()}/v1/assistant/model/select`, {
+  const res = await fetch(`${getBase()}/v1/assistant/model/select`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ provider, model, context_preset: contextPreset }),
@@ -1284,7 +1299,7 @@ export async function selectAssistantModel(provider: 'llamacpp' | 'nim', model: 
 }
 
 export async function setLocalContextPreset(provider: string, preset: string) {
-  const res = await fetch(`${getBaseUrl()}/v1/assistant/context`, {
+  const res = await fetch(`${getBase()}/v1/assistant/context`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ provider, preset }),
@@ -1294,11 +1309,35 @@ export async function setLocalContextPreset(provider: string, preset: string) {
 }
 
 export async function compactConversation(messages: Array<{ role: string; content: string }>, keepRecent = 4) {
-  const res = await fetch(`${getBaseUrl()}/v1/assistant/compact`, {
+  const res = await fetch(`${getBase()}/v1/assistant/compact`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ messages, keep_recent: keepRecent }),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
+}
+
+export async function fetchAllAvailableModels(): Promise<ModelInfo[]> {
+  const [baseModels, assistant] = await Promise.all([
+    fetchModels().catch(() => [] as ModelInfo[]),
+    fetchAssistantModels().catch(() => null),
+  ]);
+  const byId = new Map<string, ModelInfo>();
+  for (const m of baseModels) {
+    byId.set(m.id, m);
+  }
+  const localModels: string[] = assistant?.local?.models ?? [];
+  for (const id of localModels) {
+    if (!byId.has(id)) {
+      byId.set(id, { id, object: 'model', created: 0, owned_by: 'llamacpp' });
+    }
+  }
+  const cloudModels: string[] = assistant?.cloud?.models ?? [];
+  for (const id of cloudModels) {
+    if (!byId.has(id)) {
+      byId.set(id, { id, object: 'model', created: 0, owned_by: 'nim' });
+    }
+  }
+  return Array.from(byId.values());
 }

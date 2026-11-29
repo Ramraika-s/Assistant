@@ -229,6 +229,11 @@ def serve(
         )
         sys.exit(1)
 
+    # Ensure repo-local .env is loaded before reading credentials, config, or engines.
+    from openjarvis.core.env_loader import load_repo_dotenv
+
+    load_repo_dotenv()
+
     # Tool credentials saved through the browser UI live in the OpenJarvis
     # credential store. Restore them before engines and tools are constructed
     # so availability checks and tool instances see the same environment.
@@ -266,6 +271,26 @@ def serve(
         model_name or config.server.model or config.intelligence.default_model or None
     )
     resolved = get_engine(config, engine_key, model=selection_model)
+    if resolved is None and engine_key in (None, "llamacpp"):
+        try:
+            from openjarvis.engine.llamacpp_launcher import get_llamacpp_launcher
+
+            _launcher = get_llamacpp_launcher()
+            _local_ggufs = _launcher.list_local_models()
+            if _local_ggufs and _launcher._binary.is_file():
+                _target_gguf = (
+                    selection_model
+                    if selection_model and selection_model in _local_ggufs
+                    else _local_ggufs[0]
+                )
+                console.print(
+                    f"  Local llama.cpp: [cyan]starting {_target_gguf}[/cyan] "
+                    f"(preset={_launcher.context_preset})"
+                )
+                _launcher.ensure_running(_target_gguf)
+                resolved = get_engine(config, "llamacpp", model=None)
+        except Exception as exc:
+            logger.debug("Lazy llama-server bootstrap skipped: %s", exc)
     if resolved is None:
         console.print(
             "[red bold]No inference engine available.[/red bold]\n\n"
