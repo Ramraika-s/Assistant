@@ -157,7 +157,7 @@ impl CapabilityPolicy {
 
 impl Default for CapabilityPolicy {
     fn default() -> Self {
-        Self::new(false)
+        Self::new(true)
     }
 }
 

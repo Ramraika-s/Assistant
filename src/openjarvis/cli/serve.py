@@ -730,8 +730,10 @@ def serve(
         except (FileNotFoundError, ImportError):
             pass
 
-    from openjarvis.server.auth_middleware import check_bind_safety
+    from openjarvis.server.auth_middleware import check_bind_safety, ensure_local_api_key
 
+    if not api_key and _os.environ.get("OPENJARVIS_ALLOW_UNAUTHENTICATED_LOCAL", "") != "1":
+        api_key = ensure_local_api_key()
     check_bind_safety(bind_host, api_key=api_key)
 
     # Log credential status at startup

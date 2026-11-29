@@ -110,6 +110,13 @@ class NativeOpenHandsAgent(ToolUsingAgent):
             from openjarvis.tools.web_search import WebSearchTool
 
             executor = self._executor
+            before_hook = getattr(executor, "_before_tool_call", None)
+            if before_hook is not None:
+                try:
+                    if before_hook("web_search", {"query": url}) is not True:
+                        return text, False
+                except Exception:
+                    return text, False
             result = execute_secured_tool(
                 WebSearchTool(),
                 {"query": url},

@@ -40,7 +40,6 @@ dependencies = [
     "multidict>=6.9.1",
     "openai>=1.30",
     "nvidia-ml-py>=12.560.30",
-    "posthog>=3.0",
     # Process identity and descendant cleanup for the source-checkout GUI.
     "psutil>=5.9",
     "python-telegram-bot>=22.8",
@@ -175,7 +174,7 @@ pdf = ["pdfplumber>=0.10"]
 # Kept as a compatibility extra for existing install commands. Cron support is
 # a core scheduler contract now, so croniter is also installed unconditionally.
 scheduler = ["croniter>=2.0"]
-security-signing = ["cryptography>=43"]
+security-signing = ["cryptography>=43", "keyring>=25"]
 sandbox-wasm = ["wasmtime>=25"]
 sandbox-docker = ["docker>=7.0"]
 dashboard = ["textual>=0.80"]
@@ -271,7 +270,6 @@ exclude = [
 "src/openjarvis/agents/claude_code_runner/package.json" = "_node_modules/claude_code_runner/package.json"
 "src/openjarvis/channels/whatsapp_baileys_bridge" = "_node_modules/whatsapp_baileys_bridge"
 "scripts/install" = "_install_scripts"
-"deploy/windows" = "_deploy/windows"
 # Starter presets for `jarvis init --preset` live outside the package in the
 # source tree; bundle a copy so installed wheels can find them.
 "configs/openjarvis/examples" = "openjarvis/presets"

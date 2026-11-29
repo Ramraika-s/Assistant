@@ -397,6 +397,20 @@ class ToolExecutor:
         if isinstance(params, dict):
             params.pop("_taint", None)
 
+        # Fail-closed governance hook (applies uniformly across all agent types)
+        before_hook = getattr(self, "_before_tool_call", None)
+        if before_hook is not None:
+            try:
+                allowed = before_hook(tool_call.name, dict(params) if isinstance(params, dict) else {})
+            except Exception:
+                allowed = False
+            if allowed is not True:
+                return ToolResult(
+                    tool_name=tool_call.name,
+                    content=f"Tool '{tool_call.name}' blocked by before_tool_call governance hook.",
+                    success=False,
+                )
+
         # Confirmation check for sensitive tools
         if tool.spec.requires_confirmation:
             if not self._interactive or self._confirm_callback is None:

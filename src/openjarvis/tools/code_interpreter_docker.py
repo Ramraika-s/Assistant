@@ -80,19 +80,26 @@ class DockerCodeInterpreterTool(BaseTool):
             )
 
         try:
+            import os as _os
+            if not _os.environ.get("DOCKER_HOST"):
+                _podman_sock = f"/run/user/{_os.getuid()}/podman/podman.sock" if hasattr(_os, "getuid") else ""
+                if _podman_sock and _os.path.exists(_podman_sock):
+                    _os.environ["DOCKER_HOST"] = f"unix://{_podman_sock}"
             client = docker.from_env()
 
             container = client.containers.run(
                 self._image,
                 ["python", "-c", code],
                 detach=True,
+                user="65534:65534",
+                cap_drop=["ALL"],
+                security_opt=["no-new-privileges:true"],
                 mem_limit=self._memory_limit,
                 nano_cpus=self._cpu_count * 10**9,
                 network_disabled=self._network_disabled,
                 pids_limit=self._pids_limit,
                 read_only=True,
-                # tmpfs for /tmp so code can write temp files
-                tmpfs={"/tmp": "size=64m"},
+                tmpfs={"/tmp": "size=64m,noexec,nosuid,nodev"},
                 stderr=True,
                 stdout=True,
             )

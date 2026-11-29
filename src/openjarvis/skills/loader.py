@@ -126,9 +126,9 @@ def load_skill(
     # Scan for prompt injection if requested
     if scan_for_injection:
         try:
-            from openjarvis.security.scanner import SecretScanner
+            from openjarvis.security.injection_scanner import InjectionScanner
 
-            scanner = SecretScanner()
+            scanner = InjectionScanner()
             for step in manifest.steps:
                 scan_result = scanner.scan(step.arguments_template)
                 if scan_result.findings:

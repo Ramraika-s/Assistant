@@ -174,7 +174,10 @@ async def ingest_files(
                 detail=(f"Unsupported file type: {ext}. Allowed: {allowed}"),
             )
 
-        data = await upload.read()
+        MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+        data = await upload.read(MAX_UPLOAD_BYTES + 1)
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail='Uploaded file exceeds 25 MB limit')
 
         # Parse content based on extension
         if ext in (".txt", ".md", ".csv"):

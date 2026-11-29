@@ -18,7 +18,7 @@ default_model = "qwen3.5:9b"       # Good balance of speed + quality on M1/M2/M3
 default_agent = "simple"
 
 [tools]
-enabled = ["code_interpreter", "web_search", "file_read", "shell_exec", "digest_collect", "text_to_speech"]
+enabled = ["code_interpreter", "web_search", "file_read", "digest_collect", "text_to_speech"]
 
 # ─── Morning Digest ─────────────────────────────────────────
 

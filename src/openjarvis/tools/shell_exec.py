@@ -148,14 +148,7 @@ class ShellExecTool(BaseTool):
                             " Must exist and be a directory."
                         ),
                     },
-                    "env_passthrough": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": (
-                            "Additional environment variable names"
-                            " to pass through from the host."
-                        ),
-                    },
+
                 },
                 "required": ["command"],
             },
@@ -185,32 +178,40 @@ class ShellExecTool(BaseTool):
         if timeout > _MAX_TIMEOUT:
             timeout = _MAX_TIMEOUT
 
-        # Validate working_dir
+        # Validate working_dir against security.allowed_dirs & sensitive file policy
         working_dir = params.get("working_dir")
         if working_dir is not None:
-            wd_path = Path(working_dir)
-            if not wd_path.exists():
-                return ToolResult(
-                    tool_name="shell_exec",
-                    content=f"Working directory does not exist: {working_dir}",
-                    success=False,
-                )
-            if not wd_path.is_dir():
-                return ToolResult(
-                    tool_name="shell_exec",
-                    content=f"Working directory is not a directory: {working_dir}",
-                    success=False,
-                )
+            from openjarvis.security.file_policy import is_sensitive_file
+            from openjarvis.tools._paths import resolve_allowed_dirs
 
-        # Build sanitised environment
+            wd_path = Path(working_dir).expanduser().resolve()
+            if not wd_path.exists() or not wd_path.is_dir():
+                return ToolResult(
+                    tool_name="shell_exec",
+                    content=f"Invalid working directory: {working_dir}",
+                    success=False,
+                )
+            if is_sensitive_file(wd_path):
+                return ToolResult(
+                    tool_name="shell_exec",
+                    content=f"Access denied: sensitive working directory {working_dir}",
+                    success=False,
+                )
+            allowed_dirs = [Path(d).expanduser().resolve() for d in resolve_allowed_dirs(None)]
+            if allowed_dirs and not any(wd_path == d or wd_path.is_relative_to(d) for d in allowed_dirs):
+                return ToolResult(
+                    tool_name="shell_exec",
+                    content=f"Access denied: working directory outside allowed_dirs: {working_dir}",
+                    success=False,
+                )
+            working_dir = str(wd_path)
+
+        # Build sanitised environment (LLM-controlled env_passthrough permanently removed)
+        _SECRET_SUBSTRS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "AUTH", "AWS_", "SSH_")
         env: dict[str, str] = {}
         for key in _BASE_ENV_KEYS:
-            val = os.environ.get(key)
-            if val is not None:
-                env[key] = val
-
-        env_passthrough: List[str] = params.get("env_passthrough") or []
-        for key in env_passthrough:
+            if any(s in key.upper() for s in _SECRET_SUBSTRS):
+                continue
             val = os.environ.get(key)
             if val is not None:
                 env[key] = val

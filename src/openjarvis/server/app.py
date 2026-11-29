@@ -180,6 +180,7 @@ def create_app(
     api_key: str = "",
     webhook_config: dict | None = None,
     cors_origins: list[str] | None = None,
+    allowed_hosts: list[str] | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application.
 
@@ -282,6 +283,7 @@ def create_app(
     # Defense in depth: a literal "*" with credentials is unsafe. Refuse it.
     _origins = [o for o in _origins if o != "*"]
     # Store dependencies in app state
+    app.state.cors_origins = list(_origins)
     app.state.engine = engine
     app.state.model = model
     app.state.agent = agent
@@ -502,19 +504,12 @@ def create_app(
 
     app.add_middleware(TimezoneMiddleware)
 
-    # API key authentication middleware
+    # API key authentication middleware (fail closed — never silently skip)
     if api_key:
-        try:
-            from openjarvis.server.auth_middleware import AuthMiddleware
+        from openjarvis.server.auth_middleware import AuthMiddleware
 
-            app.add_middleware(AuthMiddleware, api_key=api_key)
-        except Exception as exc:
-            logger.debug("Auth middleware init skipped: %s", exc)
+        app.add_middleware(AuthMiddleware, api_key=api_key)
 
-    # Register CORS last so it is the outermost middleware. In addition to
-    # handling preflights, this ensures browser clients can read 401 responses
-    # produced directly by AuthMiddleware instead of seeing an opaque CORS
-    # network error.
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_origins,
@@ -522,6 +517,20 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    # Outermost DNS-rebinding protection via Host header validation.
+    from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+    _env_hosts = os.environ.get("OPENJARVIS_ALLOWED_HOSTS", "").strip()
+    if allowed_hosts is not None:
+        _hosts = [h.strip() for h in allowed_hosts if h.strip() and h.strip() != "*"]
+    elif _env_hosts:
+        _hosts = [h.strip() for h in _env_hosts.split(",") if h.strip() and h.strip() != "*"]
+    else:
+        _hosts = ["127.0.0.1", "localhost", "[::1]"]
+    if not _hosts:
+        _hosts = ["127.0.0.1", "localhost", "[::1]"]
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=_hosts)
 
     # Mount webhook routes (always — SendBlue may be configured dynamically)
     if webhook_config:

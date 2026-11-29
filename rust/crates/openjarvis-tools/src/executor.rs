@@ -72,6 +72,14 @@ impl ToolExecutor {
             }
         }
 
+        // Fail-closed confirmation gate for sensitive tools
+        if tool.spec().requires_confirmation {
+            return Err(OpenJarvisError::Tool(ToolError::CapabilityDenied(
+                agent_id.unwrap_or("unknown").to_string(),
+                format!("confirmation required for tool: {tool_name}"),
+            )));
+        }
+
         // Taint check
         if let Some(taint_set) = taint {
             if let Some(violation) = check_taint(tool_name, taint_set) {

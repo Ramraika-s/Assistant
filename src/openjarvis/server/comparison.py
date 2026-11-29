@@ -289,154 +289,7 @@ COMPARISON_HTML = """\
 
 </div>
 
-<script>
-// Embedded data -- avoids API calls, keeps the page static and fast.
-const CLOUD_PRICING = {
-  "gpt-5.6-sol": {
-    input_per_1m: 5.00, output_per_1m: 30.00,
-    label: "GPT-5.6 Sol"
-  },
-  "claude-fable-5": {
-    input_per_1m: 10.00, output_per_1m: 50.00,
-    label: "Claude Fable 5"
-  },
-  "gemini-3.1-pro": {
-    input_per_1m: 2.00, output_per_1m: 12.00,
-    label: "Gemini 3.1 Pro"
-  }
-};
-
-const SCENARIOS = {
-  daily_briefing: {
-    label: "Daily Briefing",
-    description: "Morning brief every 5 minutes, 24/7",
-    calls_per_month: 8640, avg_input_tokens: 500, avg_output_tokens: 200
-  },
-  email_triage: {
-    label: "Email Triage",
-    description: "Email classification and drafting every 5 minutes",
-    calls_per_month: 8640, avg_input_tokens: 800, avg_output_tokens: 300
-  },
-  research_assistant: {
-    label: "Research Assistant",
-    description: "Deep research queries, ~20 per day",
-    calls_per_month: 600, avg_input_tokens: 2000, avg_output_tokens: 1500
-  },
-  overnight_coder: {
-    label: "Overnight Coder",
-    description: "Automated coding tasks, ~100 per night",
-    calls_per_month: 3000, avg_input_tokens: 3000, avg_output_tokens: 2000
-  },
-  always_on: {
-    label: "Always-On (All Above)",
-    description: "All use cases combined",
-    calls_per_month: 20880, avg_input_tokens: 1200, avg_output_tokens: 700
-  }
-};
-
-function fmtDollar(n) {
-  if (n >= 1000) return '$' + n.toLocaleString(
-    'en-US', {minimumFractionDigits: 2,
-              maximumFractionDigits: 2});
-  if (n >= 1) return '$' + n.toFixed(2);
-  if (n >= 0.01) return '$' + n.toFixed(3);
-  if (n > 0) return '$' + n.toFixed(4);
-  return '$0.00';
-}
-
-function calcMonthlyCost(callsPerMonth, avgIn, avgOut, providerKey) {
-  const p = CLOUD_PRICING[providerKey];
-  const inputCost = (callsPerMonth * avgIn / 1e6) * p.input_per_1m;
-  const outputCost = (callsPerMonth * avgOut / 1e6) * p.output_per_1m;
-  return inputCost + outputCost;
-}
-
-// -- Scenario picker --
-const picker = document.getElementById('scenario-picker');
-let activeScenario = 'always_on';
-
-Object.entries(SCENARIOS).forEach(([key, sc]) => {
-  const btn = document.createElement('button');
-  btn.className = 'scenario-btn' + (key === activeScenario ? ' active' : '');
-  btn.textContent = sc.label;
-  btn.dataset.scenario = key;
-  btn.addEventListener('click', () => selectScenario(key));
-  picker.appendChild(btn);
-});
-
-function selectScenario(key) {
-  activeScenario = key;
-  document.querySelectorAll('.scenario-btn').forEach(b => {
-    b.classList.toggle('active', b.dataset.scenario === key);
-  });
-  updateTable();
-}
-
-function updateTable() {
-  const sc = SCENARIOS[activeScenario];
-  const i = sc.avg_input_tokens, o = sc.avg_output_tokens;
-  const c = sc.calls_per_month;
-  const gpt = calcMonthlyCost(c, i, o, 'gpt-5.6-sol');
-  const claude = calcMonthlyCost(c, i, o, 'claude-fable-5');
-  const gemini = calcMonthlyCost(c, i, o, 'gemini-3.1-pro');
-
-  document.getElementById('t-gpt-m').textContent = fmtDollar(gpt);
-  document.getElementById('t-claude-m').textContent = fmtDollar(claude);
-  document.getElementById('t-gemini-m').textContent = fmtDollar(gemini);
-
-  document.getElementById('t-gpt-a').textContent = fmtDollar(gpt * 12);
-  document.getElementById('t-claude-a').textContent = fmtDollar(claude * 12);
-  document.getElementById('t-gemini-a').textContent = fmtDollar(gemini * 12);
-
-  // Hero: max annual savings across providers
-  const maxAnnual = Math.max(gpt, claude, gemini) * 12;
-  document.getElementById('hero-annual').textContent = fmtDollar(maxAnnual);
-}
-
-// -- Interactive calculator --
-const cpdSlider = document.getElementById('cpd-slider');
-const tpcSlider = document.getElementById('tpc-slider');
-const cpdValue = document.getElementById('cpd-value');
-const tpcValue = document.getElementById('tpc-value');
-
-function updateCalc() {
-  const cpd = parseInt(cpdSlider.value, 10);
-  const tpc = parseInt(tpcSlider.value, 10);
-  cpdValue.textContent = cpd;
-  tpcValue.textContent = tpc.toLocaleString('en-US');
-
-  // Assume 60% input, 40% output split
-  const avgIn = Math.round(tpc * 0.6);
-  const avgOut = tpc - avgIn;
-  const callsPerMonth = cpd * 30;
-
-  const gpt = calcMonthlyCost(callsPerMonth, avgIn, avgOut, 'gpt-5.6-sol');
-  const claude = calcMonthlyCost(callsPerMonth, avgIn, avgOut, 'claude-fable-5');
-  const gemini = calcMonthlyCost(callsPerMonth, avgIn, avgOut, 'gemini-3.1-pro');
-
-  document.getElementById('calc-gpt').textContent = fmtDollar(gpt) + '/mo';
-  document.getElementById('calc-claude').textContent = fmtDollar(claude) + '/mo';
-  document.getElementById('calc-gemini').textContent = fmtDollar(gemini) + '/mo';
-}
-
-cpdSlider.addEventListener('input', updateCalc);
-tpcSlider.addEventListener('input', updateCalc);
-
-// -- Copy button --
-document.getElementById('copy-btn').addEventListener('click', () => {
-  const cmd = 'git clone https://github.com/open-jarvis/'
-    + 'OpenJarvis.git && cd OpenJarvis && uv sync';
-  navigator.clipboard.writeText(cmd).then(() => {
-    const btn = document.getElementById('copy-btn');
-    btn.textContent = 'Copied!';
-    setTimeout(() => { btn.textContent = 'Copy'; }, 2000);
-  });
-});
-
-// Initialize
-updateTable();
-updateCalc();
-</script>
+<script src="/comparison/app.js" defer></script>
 </body>
 </html>
 """
@@ -449,3 +302,11 @@ async def comparison():
 
 
 __all__ = ["comparison_router"]
+
+
+_COMPARISON_JS = '\n// Embedded data -- avoids API calls, keeps the page static and fast.\nconst CLOUD_PRICING = {\n  "gpt-5.6-sol": {\n    input_per_1m: 5.00, output_per_1m: 30.00,\n    label: "GPT-5.6 Sol"\n  },\n  "claude-fable-5": {\n    input_per_1m: 10.00, output_per_1m: 50.00,\n    label: "Claude Fable 5"\n  },\n  "gemini-3.1-pro": {\n    input_per_1m: 2.00, output_per_1m: 12.00,\n    label: "Gemini 3.1 Pro"\n  }\n};\n\nconst SCENARIOS = {\n  daily_briefing: {\n    label: "Daily Briefing",\n    description: "Morning brief every 5 minutes, 24/7",\n    calls_per_month: 8640, avg_input_tokens: 500, avg_output_tokens: 200\n  },\n  email_triage: {\n    label: "Email Triage",\n    description: "Email classification and drafting every 5 minutes",\n    calls_per_month: 8640, avg_input_tokens: 800, avg_output_tokens: 300\n  },\n  research_assistant: {\n    label: "Research Assistant",\n    description: "Deep research queries, ~20 per day",\n    calls_per_month: 600, avg_input_tokens: 2000, avg_output_tokens: 1500\n  },\n  overnight_coder: {\n    label: "Overnight Coder",\n    description: "Automated coding tasks, ~100 per night",\n    calls_per_month: 3000, avg_input_tokens: 3000, avg_output_tokens: 2000\n  },\n  always_on: {\n    label: "Always-On (All Above)",\n    description: "All use cases combined",\n    calls_per_month: 20880, avg_input_tokens: 1200, avg_output_tokens: 700\n  }\n};\n\nfunction fmtDollar(n) {\n  if (n >= 1000) return \'$\' + n.toLocaleString(\n    \'en-US\', {minimumFractionDigits: 2,\n              maximumFractionDigits: 2});\n  if (n >= 1) return \'$\' + n.toFixed(2);\n  if (n >= 0.01) return \'$\' + n.toFixed(3);\n  if (n > 0) return \'$\' + n.toFixed(4);\n  return \'$0.00\';\n}\n\nfunction calcMonthlyCost(callsPerMonth, avgIn, avgOut, providerKey) {\n  const p = CLOUD_PRICING[providerKey];\n  const inputCost = (callsPerMonth * avgIn / 1e6) * p.input_per_1m;\n  const outputCost = (callsPerMonth * avgOut / 1e6) * p.output_per_1m;\n  return inputCost + outputCost;\n}\n\n// -- Scenario picker --\nconst picker = document.getElementById(\'scenario-picker\');\nlet activeScenario = \'always_on\';\n\nObject.entries(SCENARIOS).forEach(([key, sc]) => {\n  const btn = document.createElement(\'button\');\n  btn.className = \'scenario-btn\' + (key === activeScenario ? \' active\' : \'\');\n  btn.textContent = sc.label;\n  btn.dataset.scenario = key;\n  btn.addEventListener(\'click\', () => selectScenario(key));\n  picker.appendChild(btn);\n});\n\nfunction selectScenario(key) {\n  activeScenario = key;\n  document.querySelectorAll(\'.scenario-btn\').forEach(b => {\n    b.classList.toggle(\'active\', b.dataset.scenario === key);\n  });\n  updateTable();\n}\n\nfunction updateTable() {\n  const sc = SCENARIOS[activeScenario];\n  const i = sc.avg_input_tokens, o = sc.avg_output_tokens;\n  const c = sc.calls_per_month;\n  const gpt = calcMonthlyCost(c, i, o, \'gpt-5.6-sol\');\n  const claude = calcMonthlyCost(c, i, o, \'claude-fable-5\');\n  const gemini = calcMonthlyCost(c, i, o, \'gemini-3.1-pro\');\n\n  document.getElementById(\'t-gpt-m\').textContent = fmtDollar(gpt);\n  document.getElementById(\'t-claude-m\').textContent = fmtDollar(claude);\n  document.getElementById(\'t-gemini-m\').textContent = fmtDollar(gemini);\n\n  document.getElementById(\'t-gpt-a\').textContent = fmtDollar(gpt * 12);\n  document.getElementById(\'t-claude-a\').textContent = fmtDollar(claude * 12);\n  document.getElementById(\'t-gemini-a\').textContent = fmtDollar(gemini * 12);\n\n  // Hero: max annual savings across providers\n  const maxAnnual = Math.max(gpt, claude, gemini) * 12;\n  document.getElementById(\'hero-annual\').textContent = fmtDollar(maxAnnual);\n}\n\n// -- Interactive calculator --\nconst cpdSlider = document.getElementById(\'cpd-slider\');\nconst tpcSlider = document.getElementById(\'tpc-slider\');\nconst cpdValue = document.getElementById(\'cpd-value\');\nconst tpcValue = document.getElementById(\'tpc-value\');\n\nfunction updateCalc() {\n  const cpd = parseInt(cpdSlider.value, 10);\n  const tpc = parseInt(tpcSlider.value, 10);\n  cpdValue.textContent = cpd;\n  tpcValue.textContent = tpc.toLocaleString(\'en-US\');\n\n  // Assume 60% input, 40% output split\n  const avgIn = Math.round(tpc * 0.6);\n  const avgOut = tpc - avgIn;\n  const callsPerMonth = cpd * 30;\n\n  const gpt = calcMonthlyCost(callsPerMonth, avgIn, avgOut, \'gpt-5.6-sol\');\n  const claude = calcMonthlyCost(callsPerMonth, avgIn, avgOut, \'claude-fable-5\');\n  const gemini = calcMonthlyCost(callsPerMonth, avgIn, avgOut, \'gemini-3.1-pro\');\n\n  document.getElementById(\'calc-gpt\').textContent = fmtDollar(gpt) + \'/mo\';\n  document.getElementById(\'calc-claude\').textContent = fmtDollar(claude) + \'/mo\';\n  document.getElementById(\'calc-gemini\').textContent = fmtDollar(gemini) + \'/mo\';\n}\n\ncpdSlider.addEventListener(\'input\', updateCalc);\ntpcSlider.addEventListener(\'input\', updateCalc);\n\n// -- Copy button --\ndocument.getElementById(\'copy-btn\').addEventListener(\'click\', () => {\n  const cmd = \'git clone https://github.com/open-jarvis/\'\n    + \'OpenJarvis.git && cd OpenJarvis && uv sync\';\n  navigator.clipboard.writeText(cmd).then(() => {\n    const btn = document.getElementById(\'copy-btn\');\n    btn.textContent = \'Copied!\';\n    setTimeout(() => { btn.textContent = \'Copy\'; }, 2000);\n  });\n});\n\n// Initialize\nupdateTable();\nupdateCalc();\n'
+
+@comparison_router.get('/comparison/app.js')
+async def serve_comparison_js():
+    from fastapi.responses import Response
+    return Response(content=_COMPARISON_JS, media_type='application/javascript')

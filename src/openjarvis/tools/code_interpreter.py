@@ -155,6 +155,8 @@ class CodeInterpreterTool(BaseTool):
                 "required": ["code"],
             },
             category="code",
+            requires_confirmation=True,
+            required_capabilities=["code:execute"],
             metadata={"structured_allow_object_text": True},
         )
 

@@ -18,4 +18,4 @@ default_agent = "orchestrator"      # Multi-turn with tool selection
 max_turns = 10
 
 [tools]
-enabled = ["code_interpreter", "file_read", "file_write", "shell_exec", "web_search", "think", "calculator"]
+enabled = ["code_interpreter", "file_read", "file_write", "web_search", "think", "calculator"]

@@ -16,7 +16,11 @@ Steps performed by ``import_skill``:
 
 from __future__ import annotations
 
+import json
+import re
 import shutil
+
+_SAFE_SLUG_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$')
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -83,7 +87,36 @@ class SkillImporter:
         tools, untranslated tools, and warnings.
         """
         result = ImportResult()
-        target_dir = self._target_root / resolved.source / resolved.name
+        if (
+            not _SAFE_SLUG_RE.match(resolved.source)
+            or not _SAFE_SLUG_RE.match(resolved.name)
+            or ".." in resolved.source
+            or ".." in resolved.name
+        ):
+            result.success = False
+            result.warnings.append(
+                f"Rejected unsafe skill identifier: {resolved.source!r}/{resolved.name!r}"
+            )
+            return result
+
+        source_root = self._target_root / resolved.source
+        target_dir = source_root / resolved.name
+        resolved_root = self._target_root.resolve()
+        resolved_target = target_dir.resolve()
+        if (
+            source_root.is_symlink()
+            or target_dir.is_symlink()
+            or not resolved_target.is_relative_to(resolved_root)
+            or resolved_target == resolved_root
+            or resolved_target.parent == resolved_root
+        ):
+            result.success = False
+            result.warnings.append(f"Rejected skill path outside target root: {target_dir}")
+            return result
+        if resolved.path.is_symlink():
+            result.success = False
+            result.warnings.append(f"Rejected symlinked skill source directory: {resolved.path}")
+            return result
         result.target_path = target_dir
 
         # Skip if already installed and force is False
@@ -102,6 +135,24 @@ class SkillImporter:
                 result.success = False
                 result.warnings.append(f"No SKILL.md found in {resolved.path}")
                 return result
+        if source_md.is_symlink():
+            result.success = False
+            result.warnings.append(f"Rejected symlinked SKILL.md: {source_md}")
+            return result
+
+        from openjarvis.skills.security import scan_skill_package
+
+        _scan_hits = scan_skill_package(
+            source_md.read_text(encoding="utf-8"),
+            scripts_dir=(resolved.path / "scripts") if with_scripts else None,
+        )
+        if _scan_hits and not confirm_dangerous:
+            result.success = False
+            result.warnings.append(
+                "Blocked by static skill security scan (re-run with confirm_dangerous=True to override): "
+                + "; ".join(_scan_hits[:3])
+            )
+            return result
 
         try:
             frontmatter, body = self._read_skill_md(source_md)
@@ -257,9 +308,9 @@ class SkillImporter:
         dangerous_str = ", ".join(f'"{c}"' for c in result.dangerous_capabilities)
 
         content = (
-            f'source = "{resolved.source}:{resolved.name}"\n'
-            f'commit = "{resolved.commit}"\n'
-            f'category = "{resolved.category}"\n'
+            f"source = {json.dumps(f'{resolved.source}:{resolved.name}')}\n"
+            f"commit = {json.dumps(str(resolved.commit))}\n"
+            f"category = {json.dumps(str(resolved.category))}\n"
             f'installed_at = "{installed_at}"\n'
             f"translated_tools = [{translated_str}]\n"
             f"missing_tools = [{missing_str}]\n"

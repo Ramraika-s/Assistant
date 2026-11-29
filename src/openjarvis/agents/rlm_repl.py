@@ -210,26 +210,30 @@ class RLMRepl:
         if violation is not None:
             return f"Error: {violation}"
 
-        stdout_buf = io.StringIO()
-        stderr_buf = io.StringIO()
+        from openjarvis.sandbox.repl_backend import ContainerReplBackend
 
-        try:
-            with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
-                exec(code, self._namespace)  # noqa: S102
-        except Exception as exc:
-            error_msg = f"{type(exc).__name__}: {exc}"
-            return error_msg
+        backend = getattr(self, "_container_backend", None)
+        if backend is None:
+            callbacks = {}
+            for _cb_name in ("llm_query", "llm_batch", "tool_call", "read_file", "read_file_chunk"):
+                if callable(self._namespace.get(_cb_name)):
+                    callbacks[_cb_name] = self._namespace[_cb_name]
+            backend = ContainerReplBackend(
+                max_output=self._max_output_chars,
+                host_callbacks=callbacks,
+            )
+            if "context" in self._namespace and isinstance(self._namespace["context"], (str, int, float, bool, list, dict)):
+                try:
+                    backend.set_variable("context", self._namespace["context"])
+                except Exception:
+                    pass
+            self._container_backend = backend
 
-        output = stdout_buf.getvalue()
-        err_output = stderr_buf.getvalue()
-        if err_output:
-            output += ("\n" if output else "") + err_output
-
-        # Truncate if needed
-        if len(output) > self._max_output_chars:
-            output = output[: self._max_output_chars] + "\n... (output truncated)"
-
-        return output
+        res = backend.execute(code)
+        if res.terminated:
+            self._terminated = True
+            self._final_answer = res.final_answer
+        return res.output
 
     # ------------------------------------------------------------------
     # Namespace access

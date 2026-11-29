@@ -299,128 +299,7 @@ DASHBOARD_HTML = """\
 
 </div>
 
-<script>
-function fmt(n) {
-  if (n >= 1e15) return (n / 1e15).toFixed(2) + ' PetaFLOP';
-  if (n >= 1e12) return (n / 1e12).toFixed(2) + ' TeraFLOP';
-  if (n >= 1e9) return (n / 1e9).toFixed(2) + ' GigaFLOP';
-  if (n >= 1e6) return (n / 1e6).toFixed(2) + ' MegaFLOP';
-  if (n >= 1e3) return (n / 1e3).toFixed(1) + ' KiloFLOP';
-  return n.toFixed(0) + ' FLOP';
-}
-
-function fmtNum(n) {
-  return n.toLocaleString('en-US');
-}
-
-function fmtDollar(n) {
-  if (n >= 1000) return '$' + n.toLocaleString(
-    'en-US', {minimumFractionDigits: 2,
-              maximumFractionDigits: 2});
-  if (n >= 1) return '$' + n.toFixed(2);
-  if (n >= 0.01) return '$' + n.toFixed(3);
-  if (n > 0) return '$' + n.toFixed(4);
-  return '$0.00';
-}
-
-function fmtEnergy(joules) {
-  if (joules >= 3600000) return (joules / 3600000).toFixed(2) + ' kWh';
-  if (joules >= 3600) return (joules / 3600).toFixed(2) + ' Wh';
-  if (joules >= 1000) return (joules / 1000).toFixed(1) + ' kJ';
-  return joules.toFixed(1) + ' J';
-}
-
-function fmtCO2(grams) {
-  if (grams >= 1000) return (grams / 1000).toFixed(2) + ' kg';
-  return grams.toFixed(1) + ' g';
-}
-
-async function refresh() {
-  try {
-    const resp = await fetch('/v1/savings');
-    if (!resp.ok) return;
-    const d = await resp.json();
-
-    document.getElementById('total-calls').textContent = fmtNum(d.total_calls);
-    document.getElementById('prompt-tokens')
-      .textContent = fmtNum(d.total_prompt_tokens);
-    document.getElementById('completion-tokens')
-      .textContent = fmtNum(d.total_completion_tokens);
-    document.getElementById('total-tokens')
-      .textContent = fmtNum(d.total_tokens);
-
-    const providerMap = {};
-    (d.per_provider || []).forEach(p => {
-      providerMap[p.provider] = p;
-    });
-
-    // OpenAI / GPT-5.6 Sol
-    const oa = providerMap['gpt-5.6-sol'] || {};
-    document.getElementById('save-openai')
-      .textContent = fmtDollar(oa.total_cost || 0);
-    document.getElementById('save-openai-in')
-      .textContent = fmtDollar(oa.input_cost || 0);
-    document.getElementById('save-openai-out')
-      .textContent = fmtDollar(oa.output_cost || 0);
-
-    // Anthropic / Claude Fable 5
-    const an = providerMap['claude-fable-5'] || {};
-    document.getElementById('save-anthropic')
-      .textContent = fmtDollar(an.total_cost || 0);
-    document.getElementById('save-anthropic-in')
-      .textContent = fmtDollar(an.input_cost || 0);
-    document.getElementById('save-anthropic-out')
-      .textContent = fmtDollar(an.output_cost || 0);
-
-    // Google / Gemini 3.1 Pro
-    const go = providerMap['gemini-3.1-pro'] || {};
-    document.getElementById('save-google')
-      .textContent = fmtDollar(go.total_cost || 0);
-    document.getElementById('save-google-in')
-      .textContent = fmtDollar(go.input_cost || 0);
-    document.getElementById('save-google-out')
-      .textContent = fmtDollar(go.output_cost || 0);
-
-    // Monthly projections
-    const proj = d.monthly_projection || {};
-    document.getElementById('proj-openai')
-      .textContent = fmtDollar(proj['gpt-5.6-sol'] || 0);
-    document.getElementById('proj-anthropic')
-      .textContent = fmtDollar(proj['claude-fable-5'] || 0);
-    document.getElementById('proj-google')
-      .textContent = fmtDollar(proj['gemini-3.1-pro'] || 0);
-
-    // Energy / FLOPs (use GPT-5.6 Sol as reference)
-    const ej = oa.energy_joules || 0;
-    const eWh = oa.energy_wh || 0;
-    const fl = oa.flops || 0;
-    const co2 = (eWh / 1000) * 390; // grams CO2 (US grid avg 0.39 kg/kWh)
-
-    document.getElementById('energy-joules')
-      .innerHTML = fmtEnergy(ej) +
-      ' <span class="munit"></span>';
-    document.getElementById('energy-kwh')
-      .textContent = (eWh / 1000).toFixed(4) +
-      ' kWh of cloud datacenter energy avoided';
-    document.getElementById('flops-val')
-      .innerHTML = fmt(fl) +
-      ' <span class="munit"></span>';
-    document.getElementById('flops-sub')
-      .textContent =
-      'cloud compute operations not needed';
-    document.getElementById('co2-val')
-      .innerHTML = fmtCO2(co2) +
-      ' <span class="munit"></span>';
-
-  } catch (e) {
-    document.getElementById('status-text')
-      .textContent = 'Connection error — retrying...';
-  }
-}
-
-refresh();
-setInterval(refresh, 5000);
-</script>
+<script src="/dashboard/app.js" defer></script>
 </body>
 </html>
 """
@@ -433,3 +312,11 @@ async def dashboard():
 
 
 __all__ = ["dashboard_router"]
+
+
+_DASHBOARD_JS = '\nfunction fmt(n) {\n  if (n >= 1e15) return (n / 1e15).toFixed(2) + \' PetaFLOP\';\n  if (n >= 1e12) return (n / 1e12).toFixed(2) + \' TeraFLOP\';\n  if (n >= 1e9) return (n / 1e9).toFixed(2) + \' GigaFLOP\';\n  if (n >= 1e6) return (n / 1e6).toFixed(2) + \' MegaFLOP\';\n  if (n >= 1e3) return (n / 1e3).toFixed(1) + \' KiloFLOP\';\n  return n.toFixed(0) + \' FLOP\';\n}\n\nfunction fmtNum(n) {\n  return n.toLocaleString(\'en-US\');\n}\n\nfunction fmtDollar(n) {\n  if (n >= 1000) return \'$\' + n.toLocaleString(\n    \'en-US\', {minimumFractionDigits: 2,\n              maximumFractionDigits: 2});\n  if (n >= 1) return \'$\' + n.toFixed(2);\n  if (n >= 0.01) return \'$\' + n.toFixed(3);\n  if (n > 0) return \'$\' + n.toFixed(4);\n  return \'$0.00\';\n}\n\nfunction fmtEnergy(joules) {\n  if (joules >= 3600000) return (joules / 3600000).toFixed(2) + \' kWh\';\n  if (joules >= 3600) return (joules / 3600).toFixed(2) + \' Wh\';\n  if (joules >= 1000) return (joules / 1000).toFixed(1) + \' kJ\';\n  return joules.toFixed(1) + \' J\';\n}\n\nfunction fmtCO2(grams) {\n  if (grams >= 1000) return (grams / 1000).toFixed(2) + \' kg\';\n  return grams.toFixed(1) + \' g\';\n}\n\nasync function refresh() {\n  try {\n    const resp = await fetch(\'/v1/savings\');\n    if (!resp.ok) return;\n    const d = await resp.json();\n\n    document.getElementById(\'total-calls\').textContent = fmtNum(d.total_calls);\n    document.getElementById(\'prompt-tokens\')\n      .textContent = fmtNum(d.total_prompt_tokens);\n    document.getElementById(\'completion-tokens\')\n      .textContent = fmtNum(d.total_completion_tokens);\n    document.getElementById(\'total-tokens\')\n      .textContent = fmtNum(d.total_tokens);\n\n    const providerMap = {};\n    (d.per_provider || []).forEach(p => {\n      providerMap[p.provider] = p;\n    });\n\n    // OpenAI / GPT-5.6 Sol\n    const oa = providerMap[\'gpt-5.6-sol\'] || {};\n    document.getElementById(\'save-openai\')\n      .textContent = fmtDollar(oa.total_cost || 0);\n    document.getElementById(\'save-openai-in\')\n      .textContent = fmtDollar(oa.input_cost || 0);\n    document.getElementById(\'save-openai-out\')\n      .textContent = fmtDollar(oa.output_cost || 0);\n\n    // Anthropic / Claude Fable 5\n    const an = providerMap[\'claude-fable-5\'] || {};\n    document.getElementById(\'save-anthropic\')\n      .textContent = fmtDollar(an.total_cost || 0);\n    document.getElementById(\'save-anthropic-in\')\n      .textContent = fmtDollar(an.input_cost || 0);\n    document.getElementById(\'save-anthropic-out\')\n      .textContent = fmtDollar(an.output_cost || 0);\n\n    // Google / Gemini 3.1 Pro\n    const go = providerMap[\'gemini-3.1-pro\'] || {};\n    document.getElementById(\'save-google\')\n      .textContent = fmtDollar(go.total_cost || 0);\n    document.getElementById(\'save-google-in\')\n      .textContent = fmtDollar(go.input_cost || 0);\n    document.getElementById(\'save-google-out\')\n      .textContent = fmtDollar(go.output_cost || 0);\n\n    // Monthly projections\n    const proj = d.monthly_projection || {};\n    document.getElementById(\'proj-openai\')\n      .textContent = fmtDollar(proj[\'gpt-5.6-sol\'] || 0);\n    document.getElementById(\'proj-anthropic\')\n      .textContent = fmtDollar(proj[\'claude-fable-5\'] || 0);\n    document.getElementById(\'proj-google\')\n      .textContent = fmtDollar(proj[\'gemini-3.1-pro\'] || 0);\n\n    // Energy / FLOPs (use GPT-5.6 Sol as reference)\n    const ej = oa.energy_joules || 0;\n    const eWh = oa.energy_wh || 0;\n    const fl = oa.flops || 0;\n    const co2 = (eWh / 1000) * 390; // grams CO2 (US grid avg 0.39 kg/kWh)\n\n    document.getElementById(\'energy-joules\')\n      .innerHTML = fmtEnergy(ej) +\n      \' <span class="munit"></span>\';\n    document.getElementById(\'energy-kwh\')\n      .textContent = (eWh / 1000).toFixed(4) +\n      \' kWh of cloud datacenter energy avoided\';\n    document.getElementById(\'flops-val\')\n      .innerHTML = fmt(fl) +\n      \' <span class="munit"></span>\';\n    document.getElementById(\'flops-sub\')\n      .textContent =\n      \'cloud compute operations not needed\';\n    document.getElementById(\'co2-val\')\n      .innerHTML = fmtCO2(co2) +\n      \' <span class="munit"></span>\';\n\n  } catch (e) {\n    document.getElementById(\'status-text\')\n      .textContent = \'Connection error — retrying...\';\n  }\n}\n\nrefresh();\nsetInterval(refresh, 5000);\n'
+
+@dashboard_router.get('/dashboard/app.js')
+async def serve_dashboard_js():
+    from fastapi.responses import Response
+    return Response(content=_DASHBOARD_JS, media_type='application/javascript')

@@ -120,11 +120,22 @@ class ContainerRunner:
             "openjarvis-sandbox=true",
             "--network",
             "none",
+            "--read-only",
+            "--user",
+            "65534:65534",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--pids-limit",
+            "64",
+            "--memory",
+            "512m",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,nodev,size=64m",
             "-i",
         ]
 
         for mount in mounts:
-            args.extend(["-v", f"{mount}:{mount}:ro"])
+            args.extend(["-v", f"{mount}:{mount}:ro,Z"])
 
         if env:
             for key, value in env.items():

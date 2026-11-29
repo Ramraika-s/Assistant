@@ -9,8 +9,10 @@ Provides:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -54,19 +56,22 @@ class OAuthProvider:
 
 # Combined scopes for all Google connectors so a single OAuth consent
 # authorises Drive, Calendar, Contacts, Gmail, and Tasks at once.
-GOOGLE_ALL_SCOPES: List[str] = [
+GOOGLE_READONLY_SCOPES: List[str] = [
     "openid",
     "email",
     "profile",
     "https://www.googleapis.com/auth/drive.readonly",
-    # calendar (not .readonly) so the proactive agent can accept/decline events.
-    "https://www.googleapis.com/auth/calendar",
+    "https://www.googleapis.com/auth/calendar.readonly",
     "https://www.googleapis.com/auth/contacts.readonly",
-    # gmail.modify (a superset of gmail.readonly) so the proactive agent
-    # can trash and label-modify (archive) emails after user approval.
-    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/tasks.readonly",
 ]
+GOOGLE_WRITE_SCOPES: List[str] = [
+    "https://www.googleapis.com/auth/calendar",
+    "https://www.googleapis.com/auth/gmail.modify",
+]
+# Least-privilege default: read-only scopes unless write scopes are explicitly requested.
+GOOGLE_ALL_SCOPES: List[str] = list(GOOGLE_READONLY_SCOPES)
 
 OAUTH_PROVIDERS: Dict[str, OAuthProvider] = {
     "google": OAuthProvider(
@@ -85,14 +90,7 @@ OAUTH_PROVIDERS: Dict[str, OAuthProvider] = {
             "gmail",
             "google_tasks",
         ),
-        credential_files=(
-            "google.json",
-            "gdrive.json",
-            "gcalendar.json",
-            "gcontacts.json",
-            "gmail.json",
-            "google_tasks.json",
-        ),
+        credential_files=("google.json",),
     ),
     "strava": OAuthProvider(
         name="strava",
@@ -190,10 +188,25 @@ _DEFAULT_SCOPES: List[str] = ["openid", "email", "profile"]
 # ---------------------------------------------------------------------------
 
 
+def generate_oauth_state() -> str:
+    """Generate a cryptographically random OAuth 2.0 CSRF state token."""
+    return secrets.token_urlsafe(32)
+
+
+def generate_pkce_pair() -> Tuple[str, str]:
+    """Generate an RFC 7636 PKCE (code_verifier, S256 code_challenge) pair."""
+    verifier = secrets.token_urlsafe(48)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
 def build_google_auth_url(
     client_id: str,
     redirect_uri: str = _DEFAULT_REDIRECT_URI,
     scopes: Optional[List[str]] = None,
+    state: Optional[str] = None,
+    code_challenge: Optional[str] = None,
 ) -> str:
     """Build a Google OAuth2 consent URL.
 
@@ -224,6 +237,11 @@ def build_google_auth_url(
         "access_type": "offline",
         "prompt": "consent",
     }
+    if state:
+        params["state"] = state
+    if code_challenge:
+        params["code_challenge"] = code_challenge
+        params["code_challenge_method"] = "S256"
     return f"{_GOOGLE_AUTH_ENDPOINT}?{urlencode(params)}"
 
 
@@ -242,29 +260,19 @@ def resolve_google_credentials(connector_path: str) -> str:
 
 
 def load_tokens(path: str) -> Optional[Dict[str, Any]]:
-    """Load OAuth tokens from a JSON file.
+    """Load OAuth tokens from OS keyring (SecretStore) with 0o600 JSON fallback."""
+    from openjarvis.security.secret_store import get_secret_store
 
-    Returns ``None`` if the file is missing, unreadable, or contains
-    invalid JSON.
-    """
     p = Path(path)
-    if not p.exists():
-        return None
-    try:
-        raw = p.read_text(encoding="utf-8")
-        return json.loads(raw)
-    except (OSError, json.JSONDecodeError):
-        return None
+    return get_secret_store().load_json(f"oauth:{p.name}", fallback_path=p)
 
 
 def save_tokens(path: str, tokens: Dict[str, Any]) -> None:
-    """Persist *tokens* to *path* as JSON with owner-only (0o600) permissions.
+    """Persist *tokens* to OS keyring (SecretStore) with 0o600 JSON fallback."""
+    from openjarvis.security.secret_store import get_secret_store
 
-    Creates parent directories as needed.
-    """
-    from openjarvis.security.file_utils import secure_write_json
-
-    secure_write_json(Path(path), tokens)
+    p = Path(path)
+    get_secret_store().save_json(f"oauth:{p.name}", tokens, fallback_path=p)
 
 
 def require_access_token(tokens: Any) -> str:
@@ -283,10 +291,11 @@ def require_access_token(tokens: Any) -> str:
 
 
 def delete_tokens(path: str) -> None:
-    """Delete the credentials file at *path* if it exists."""
+    """Delete OAuth tokens from OS keyring and disk if present."""
+    from openjarvis.security.secret_store import get_secret_store
+
     p = Path(path)
-    if p.exists():
-        p.unlink()
+    get_secret_store().delete(f"oauth:{p.name}", fallback_path=p)
 
 
 def refresh_google_token(path: str) -> Optional[str]:
@@ -355,6 +364,7 @@ def exchange_google_token(
     client_id: str,
     client_secret: str,
     redirect_uri: str = _DEFAULT_REDIRECT_URI,
+    code_verifier: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Exchange an authorization code for access + refresh tokens.
 
@@ -377,15 +387,18 @@ def exchange_google_token(
     """
     import httpx
 
+    post_data = {
+        "code": code,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": redirect_uri,
+        "grant_type": "authorization_code",
+    }
+    if code_verifier:
+        post_data["code_verifier"] = code_verifier
     resp = httpx.post(
         "https://oauth2.googleapis.com/token",
-        data={
-            "code": code,
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "redirect_uri": redirect_uri,
-            "grant_type": "authorization_code",
-        },
+        data=post_data,
         timeout=30.0,
     )
     resp.raise_for_status()
@@ -439,10 +452,15 @@ def run_oauth_flow(
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from urllib.parse import parse_qs, urlparse
 
+    expected_state = generate_oauth_state()
+    code_verifier, code_challenge = generate_pkce_pair()
+    expected_path = urlparse(redirect_uri).path or "/callback"
     auth_url = build_google_auth_url(
         client_id=client_id,
         redirect_uri=redirect_uri,
         scopes=scopes,
+        state=expected_state,
+        code_challenge=code_challenge,
     )
 
     # Mutable containers used by the callback handler closure.
@@ -452,7 +470,20 @@ def run_oauth_flow(
     class _CallbackHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 — required override name
             parsed = urlparse(self.path)
+            if parsed.path != expected_path:
+                self.send_response(404)
+                self.end_headers()
+                return
             params = parse_qs(parsed.query)
+            got_state = params.get("state", [""])[0]
+            if not got_state or not secrets.compare_digest(got_state, expected_state):
+                self.send_response(400)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(
+                    b"<html><body><h2>Invalid OAuth state</h2></body></html>"
+                )
+                return
 
             if "code" in params:
                 auth_code.append(params["code"][0])
@@ -483,27 +514,6 @@ def run_oauth_flow(
     # Parse port from redirect_uri
     port = int(urlparse(redirect_uri).port or 8789)
 
-    # Kill any stale listener on the port before starting
-    import socket
-
-    test_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        test_sock.bind(("127.0.0.1", port))
-        test_sock.close()
-    except OSError:
-        # Port in use — try to free it
-        test_sock.close()
-        import subprocess
-
-        subprocess.run(
-            ["lsof", "-t", "-i", f":{port}"],
-            capture_output=True,
-        )
-        # Wait briefly and retry
-        import time
-
-        time.sleep(1)
-
     server = HTTPServer(("127.0.0.1", port), _CallbackHandler)
     server.timeout = 120  # 2 minute timeout
 
@@ -527,6 +537,7 @@ def run_oauth_flow(
         client_id=client_id,
         client_secret=client_secret,
         redirect_uri=redirect_uri,
+        code_verifier=code_verifier,
     )
 
     # Persist tokens together with client credentials (needed for refresh)
@@ -558,6 +569,8 @@ def _wait_for_callback_code(
     port: int = 8789,
     path: str = "/callback",
     timeout: int = 120,
+    expected_state: str = "",
+    on_ready: Optional[Any] = None,
 ) -> str:
     """Start a localhost HTTP server and wait for ``?code=`` on *path*.
 
@@ -571,7 +584,22 @@ def _wait_for_callback_code(
 
     class _Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
-            params = parse_qs(urlparse(self.path).query)
+            parsed = urlparse(self.path)
+            if parsed.path != path:
+                self.send_response(404)
+                self.end_headers()
+                return
+            params = parse_qs(parsed.query)
+            if expected_state:
+                got_state = params.get("state", [""])[0]
+                if not got_state or not secrets.compare_digest(got_state, expected_state):
+                    self.send_response(400)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(
+                        b"<html><body><h2>Invalid OAuth state</h2></body></html>"
+                    )
+                    return
             if "code" in params:
                 auth_code.append(params["code"][0])
                 self.send_response(200)
@@ -620,6 +648,8 @@ def _wait_for_callback_code(
 
     server = HTTPServer((host, port), _Handler)
     server.timeout = timeout
+    if callable(on_ready):
+        on_ready()
 
     while not auth_code and not error:
         server.handle_request()
@@ -638,6 +668,7 @@ def _exchange_token(
     client_id: str,
     client_secret: str,
     redirect_uri: str,
+    code_verifier: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Exchange an authorization *code* for tokens using *provider* config."""
     import httpx
@@ -647,6 +678,8 @@ def _exchange_token(
         "redirect_uri": redirect_uri,
         "grant_type": "authorization_code",
     }
+    if code_verifier:
+        data["code_verifier"] = code_verifier
     headers: Dict[str, str] = {}
 
     if provider.token_auth == "basic":
@@ -700,26 +733,42 @@ def run_connector_oauth(
         f"{provider.callback_path}"
     )
 
+    expected_state = generate_oauth_state()
+    use_pkce = provider.name in ("google", "spotify")
+    code_verifier, code_challenge = generate_pkce_pair() if use_pkce else (None, None)
+
     # Build auth URL
     params: Dict[str, str] = {
         "client_id": client_id,
         "redirect_uri": redirect_uri,
         "response_type": "code",
         "scope": " ".join(provider.scopes),
+        "state": expected_state,
         **provider.extra_auth_params,
     }
+    if code_challenge:
+        params["code_challenge"] = code_challenge
+        params["code_challenge_method"] = "S256"
     auth_url = f"{provider.auth_endpoint}?{urlencode(params)}"
 
-    # Open browser and wait for callback
-    open_browser(auth_url)
+    # Bind callback server BEFORE opening browser
     code = _wait_for_callback_code(
         host=provider.callback_host,
         port=provider.callback_port,
         path=provider.callback_path,
+        expected_state=expected_state,
+        on_ready=lambda: open_browser(auth_url),
     )
 
     # Exchange code for tokens
-    tokens = _exchange_token(provider, code, client_id, client_secret, redirect_uri)
+    tokens = _exchange_token(
+        provider,
+        code,
+        client_id,
+        client_secret,
+        redirect_uri,
+        code_verifier=code_verifier,
+    )
     access_token = require_access_token(tokens)
 
     # Build payload with client credentials included (needed for refresh)

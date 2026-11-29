@@ -740,6 +740,21 @@ def create_connectors_router():
             "status": "disconnected",
         }
 
+    import html as _html
+    import secrets as _secrets
+    import threading as _threading
+    import time as _time
+
+    _oauth_state_lock = _threading.Lock()
+    _oauth_pending: Dict[str, Dict[str, Any]] = {}
+    _OAUTH_STATE_TTL = 600.0
+    _OAUTH_MAX_PENDING = 256
+
+    def _prune_oauth_states(now: float) -> None:
+        expired = [k for k, v in _oauth_pending.items() if now - v["created_at"] > _OAUTH_STATE_TTL]
+        for k in expired:
+            _oauth_pending.pop(k, None)
+
     @router.get("/{connector_id}/oauth/start")
     async def oauth_start(connector_id: str, request: Request):
         """Redirect to the OAuth provider's consent page.
@@ -749,6 +764,8 @@ def create_connectors_router():
         from urllib.parse import urlencode
 
         from openjarvis.connectors.oauth import (
+            generate_oauth_state,
+            generate_pkce_pair,
             get_client_credentials,
             get_provider_for_connector,
         )
@@ -774,13 +791,32 @@ def create_connectors_router():
         base_url = str(request.base_url).rstrip("/")
         callback_url = f"{base_url}/v1/connectors/{connector_id}/oauth/callback"
 
+        state = generate_oauth_state()
+        use_pkce = provider.name in ("google", "spotify")
+        code_verifier, code_challenge = generate_pkce_pair() if use_pkce else (None, None)
+        now = _time.monotonic()
+        with _oauth_state_lock:
+            _prune_oauth_states(now)
+            if len(_oauth_pending) >= _OAUTH_MAX_PENDING:
+                oldest = min(_oauth_pending, key=lambda k: _oauth_pending[k]["created_at"])
+                _oauth_pending.pop(oldest, None)
+            _oauth_pending[state] = {
+                "connector_id": connector_id,
+                "code_verifier": code_verifier,
+                "created_at": now,
+            }
+
         params = {
             "client_id": client_id,
             "redirect_uri": callback_url,
             "response_type": "code",
             "scope": " ".join(provider.scopes),
+            "state": state,
             **provider.extra_auth_params,
         }
+        if code_challenge:
+            params["code_challenge"] = code_challenge
+            params["code_challenge_method"] = "S256"
         auth_url = f"{provider.auth_endpoint}?{urlencode(params)}"
 
         from fastapi.responses import RedirectResponse
@@ -794,6 +830,7 @@ def create_connectors_router():
         request: Request,
         code: str = "",
         error: str = "",
+        state: str = "",
     ):
         """Handle OAuth callback from the provider."""
         from fastapi.responses import HTMLResponse
@@ -811,14 +848,31 @@ def create_connectors_router():
 
         _reject_pending_disconnect(connector_id)
 
-        if error:
-            _style = "font-family:system-ui;text-align:center;padding:60px"
+        now = _time.monotonic()
+        matched_entry = None
+        with _oauth_state_lock:
+            _prune_oauth_states(now)
+            for k in list(_oauth_pending.keys()):
+                if state and _secrets.compare_digest(k, state):
+                    matched_entry = _oauth_pending.pop(k, None)
+                    break
+
+        if matched_entry is None or matched_entry.get("connector_id") != connector_id:
             return HTMLResponse(
                 content=(
-                    f"<html><body style='{_style}'>"
-                    f"<h2 style='color:#ef4444'>Authorization Failed</h2>"
-                    f"<p>{error}</p>"
-                    "<script>setTimeout(()=>window.close(),3000)</script>"
+                    "<html><body><h2>Invalid or expired OAuth state</h2>"
+                    "<p>Please restart authorization from OpenJarvis.</p></body></html>"
+                ),
+                status_code=400,
+            )
+
+        if error:
+            safe_err = _html.escape(error, quote=True)
+            return HTMLResponse(
+                content=(
+                    "<html><body>"
+                    "<h2>Authorization Failed</h2>"
+                    f"<p>{safe_err}</p>"
                     "</body></html>"
                 ),
                 status_code=400,
@@ -841,16 +895,21 @@ def create_connectors_router():
 
         try:
             tokens = _exchange_token(
-                provider, code, client_id, client_secret, redirect_uri
+                provider,
+                code,
+                client_id,
+                client_secret,
+                redirect_uri,
+                code_verifier=matched_entry.get("code_verifier"),
             )
             access_token = require_access_token(tokens)
-        except Exception as exc:
-            _style = "font-family:system-ui;text-align:center;padding:60px"
+        except Exception:
+            logger.warning("OAuth token exchange failed for connector %s", connector_id, exc_info=True)
             return HTMLResponse(
                 content=(
-                    f"<html><body style='{_style}'>"
-                    f"<h2 style='color:#ef4444'>Token Exchange Failed</h2>"
-                    f"<p>{exc}</p>"
+                    "<html><body>"
+                    "<h2>Token Exchange Failed</h2>"
+                    "<p>Could not complete token exchange. Check server logs.</p>"
                     "</body></html>"
                 ),
                 status_code=500,
@@ -871,13 +930,11 @@ def create_connectors_router():
         # Clear cached instance so it picks up new credentials
         _instances.pop(connector_id, None)
 
-        _style = "font-family:system-ui;text-align:center;padding:60px"
         return HTMLResponse(
             content=(
-                f"<html><body style='{_style}'>"
-                "<h2 style='color:#22c55e'>Connected!</h2>"
+                "<html><body>"
+                "<h2>Connected!</h2>"
                 "<p>You can close this tab and return to OpenJarvis.</p>"
-                "<script>setTimeout(()=>window.close(),2000)</script>"
                 "</body></html>"
             )
         )

@@ -85,9 +85,17 @@ class AuthMiddleware(BaseHTTPMiddleware):
         endpoints. This only applies when an API key is configured at all, so
         keyless local use is unchanged.
         """
+        # OAuth callbacks are top-level browser redirects authenticated by
+        # single-use cryptographic state tokens rather than Bearer headers.
+        if path.startswith("/v1/connectors/") and path.endswith("/oauth/callback"):
+            return False
         return (
             path.startswith("/v1/")
             or path.startswith("/api/")
+            or path == "/dashboard"
+            or path.startswith("/dashboard/")
+            or path == "/comparison"
+            or path.startswith("/comparison/")
             or path == "/metrics"
             or path.startswith("/metrics/")
             or path in ("/openapi.json", "/docs", "/redoc")
@@ -99,6 +107,29 @@ class AuthMiddleware(BaseHTTPMiddleware):
 def generate_api_key() -> str:
     """Generate a new API key with ``oj_sk_`` prefix."""
     return f"oj_sk_{secrets.token_urlsafe(32)}"
+
+
+def ensure_local_api_key() -> str:
+    """Return an existing API key or generate and persist one (0o600) for loopback auth."""
+    key = os.environ.get("OPENJARVIS_API_KEY", "").strip()
+    if key:
+        return key
+    from pathlib import Path
+    from openjarvis.core.config import get_config_dir
+
+    key_file = Path(get_config_dir()) / "server_api_key"
+    if key_file.exists():
+        stored = key_file.read_text(encoding="utf-8").strip()
+        if stored:
+            return stored
+    key = generate_api_key()
+    key_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (key + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    return key
 
 
 def check_bind_safety(host: str, *, api_key: str) -> None:
@@ -118,7 +149,7 @@ def check_bind_safety(host: str, *, api_key: str) -> None:
     if not is_loop and not api_key:
         logger.error(
             "Binding to %s requires OPENJARVIS_API_KEY to be set. "
-            "Run: jarvis auth generate-key",
+            "Run: jarvis auth create-key",
             host,
         )
         sys.exit(1)
@@ -170,9 +201,13 @@ def authenticate_websocket(
     """
     credential_protocol, selected_protocol = _offered_websocket_auth(websocket)
 
-    # Match AuthMiddleware's local, keyless behavior. If a stale client still
-    # offers a well-formed auth protocol, negotiate it so the browser does not
-    # fail an otherwise allowed handshake.
+    # Enforce WebSocket Origin allowlist when an Origin header is present.
+    origin = websocket.headers.get("origin", "")
+    allowed_origins = getattr(getattr(websocket, "app", None), "state", None)
+    allowed_list = getattr(allowed_origins, "cors_origins", None)
+    if origin and allowed_list and origin not in allowed_list:
+        return False, None
+
     if not expected_key:
         return True, selected_protocol
 

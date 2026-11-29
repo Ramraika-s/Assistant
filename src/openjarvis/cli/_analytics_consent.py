@@ -26,7 +26,7 @@ def ask_analytics_consent(host: str | None = None) -> bool:
     )
     click.echo(f"Analytics destination: {host or AnalyticsConfig().host}", err=True)
     while True:
-        click.echo("Press Enter or Y to consent, or N to decline: ", nl=False, err=True)
+        click.echo("Enable anonymous usage analytics? [y/N]: ", nl=False, err=True)
         try:
             answer = stream.readline()
         except (EOFError, KeyboardInterrupt):
@@ -35,9 +35,9 @@ def ask_analytics_consent(host: str | None = None) -> bool:
         if not answer:
             return False
         answer = answer.strip().lower()
-        if answer in ("", "y", "yes"):
+        if answer in ("y", "yes"):
             return True
-        if answer in ("n", "no"):
+        if answer in ("", "n", "no"):
             return False
         click.echo("Please press Enter, type Y, or type N.", err=True)
 
