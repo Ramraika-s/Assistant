@@ -88,24 +88,75 @@ class WhatsAppConnector(BaseConnector):
     display_name = "WhatsApp"
     auth_type = "filesystem"
 
-    def __init__(self, export_path: str = "") -> None:
-        self._export_path = Path(export_path) if export_path else Path("")
+    def __init__(
+        self,
+        export_path: str = "",
+        *,
+        config_path: Optional[str | Path] = None,
+    ) -> None:
+        self._config_path_override = Path(config_path) if config_path else None
+        if export_path and str(export_path).strip():
+            self._export_path: Optional[Path] = Path(export_path).expanduser().resolve()
+        else:
+            self._export_path = self._load_persisted_path()
         self._items_synced: int = 0
         self._items_total: int = 0
         self._last_sync: Optional[datetime] = None
+
+    def _config_file(self) -> Path:
+        if self._config_path_override is not None:
+            return self._config_path_override
+        from openjarvis.core.paths import get_config_dir
+
+        return get_config_dir() / "connectors" / "whatsapp.json"
+
+    def _load_persisted_path(self) -> Optional[Path]:
+        import json
+
+        cfg = self._config_file()
+        if not cfg.is_file():
+            return None
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            raw = str(data.get("export_path", "")).strip()
+            if raw:
+                return Path(raw).expanduser().resolve()
+        except Exception:
+            pass
+        return None
+
+    def connect_path(self, path: str) -> None:
+        """Validate *path* as an existing directory and persist it to disk (0o600)."""
+        raw = (path or "").strip()
+        if not raw:
+            raise ValueError("A WhatsApp export directory path is required")
+        resolved = Path(raw).expanduser().resolve()
+        if not resolved.is_dir():
+            raise ValueError(f"Directory does not exist: {resolved}")
+        from openjarvis.security.file_utils import secure_write_json
+
+        secure_write_json(self._config_file(), {"export_path": str(resolved)})
+        self._export_path = resolved
 
     # ------------------------------------------------------------------
     # BaseConnector interface
     # ------------------------------------------------------------------
 
     def is_connected(self) -> bool:
-        """Return ``True`` if the export directory exists and contains .txt files."""
-        if not self._export_path or not self._export_path.is_dir():
+        """Return ``True`` if an export directory is configured, exists, and has .txt files."""
+        if self._export_path is None or not self._export_path.is_dir():
             return False
         return any(self._export_path.glob("*.txt"))
 
     def disconnect(self) -> None:
-        """No-op: filesystem connector has nothing to disconnect."""
+        """Clear persisted export path and mark disconnected."""
+        self._export_path = None
+        cfg = self._config_file()
+        if cfg.exists():
+            try:
+                cfg.unlink()
+            except OSError:
+                pass
 
     def sync(
         self,

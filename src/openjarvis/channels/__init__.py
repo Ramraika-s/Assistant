@@ -14,7 +14,6 @@ from openjarvis.channels._stubs import (
 _CHANNEL_MODULES = [
     "telegram",
     "discord_channel",
-    "slack",
     "webhook",
     "email_channel",
     "whatsapp",
@@ -40,7 +39,6 @@ _CHANNEL_MODULES = [
     "twitter_channel",
     "nostr_channel",
     "twilio_sms",
-    "sendblue",
     "gmail",
 ]
 

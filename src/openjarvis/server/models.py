@@ -28,6 +28,8 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: int = 1024
     stream: bool = False
     tools: Optional[List[Dict[str, Any]]] = None
+    memory_enabled: Optional[bool] = None
+    conversation_id: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -72,6 +74,7 @@ class ChatCompletionResponse(BaseModel):
     choices: List[Choice] = Field(default_factory=list)
     usage: UsageInfo = Field(default_factory=UsageInfo)
     complexity: Optional[ComplexityInfo] = None
+    openjarvis_context: Optional[Dict[str, Any]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -100,6 +103,7 @@ class ChatCompletionChunk(BaseModel):
     created: int = Field(default_factory=lambda: int(time.time()))
     model: str = ""
     choices: List[StreamChoice] = Field(default_factory=list)
+    openjarvis_context: Optional[Dict[str, Any]] = None
 
 
 # ---------------------------------------------------------------------------

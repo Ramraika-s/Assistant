@@ -7,24 +7,34 @@ import {
   bindAgentChannel,
   unbindAgentChannel,
   createManagedAgent,
-  sendblueRegisterWebhook,
-  sendblueHealth,
   getMemoryStats,
   searchMemory,
   storeMemory,
   indexMemoryPath,
+  fetchMemoryFacts,
+  addMemoryFact,
+  deleteMemoryFact,
+  fetchMemoryDocuments,
+  deleteMemoryDocument,
 } from '../lib/api';
-import type { ChannelBinding, ManagedAgent, MemoryStats, MemorySearchResult } from '../lib/api';
+import type {
+  ChannelBinding,
+  ManagedAgent,
+  MemoryStats,
+  MemorySearchResult,
+  MemoryFact,
+  MemoryDocument,
+} from '../lib/api';
 import { getBase, isTauri, authHeaders } from '../lib/api';
 import {
   Database, MessageSquare, Loader2, Brain, Search, FolderOpen, FileText,
   Mail, Hash, MessageCircle, CalendarDays, Contact, StickyNote, BookText,
-  Package, Upload, Link2, PhoneCall,
+  Package, Upload, Link2, PhoneCall, Trash2, Plus, Sparkles,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { SOURCE_CATALOG } from '../types/connectors';
 import type { ConnectRequest, ConnectorMeta, SyncStatus, OAuthSetupInfo } from '../types/connectors';
-import { listConnectors, connectSource, disconnectSourceUntilComplete, getConnector, getSyncStatus, triggerSync, startServerOAuth } from '../lib/connectors-api';
+import { listConnectors, connectSource, disconnectSourceUntilComplete, getConnector, getSyncStatus, triggerSync, cancelSync, reindexAllConnectors, startServerOAuth } from '../lib/connectors-api';
 
 // ---------------------------------------------------------------------------
 // Inline connect form (reused from AgentsPage pattern)
@@ -729,25 +739,41 @@ export function SyncStatusDisplay({
   const isComplete =
     totalIndexed > 0 && itemsTotal > 0 && totalIndexed >= itemsTotal;
 
-  // Actively syncing — single status line + reassurance line.
+  // Actively syncing — single status line + Cancel button.
   if (sync?.state === 'syncing' || syncing) {
     const rangeLabel = backlogRange ?? 'building corpus';
+    const progressLabel = itemsTotal > 0
+      ? `${totalIndexed.toLocaleString()} / ${itemsTotal.toLocaleString()} ${unitLabel}`
+      : `${totalIndexed.toLocaleString()} ${unitLabel}`;
     return (
       <div>
-        <div style={{ fontSize: 11, color: 'var(--color-warning)', marginBottom: 4 }}>
-          Indexed{' '}
-          <span key={totalIndexed} className="sync-bump">
-            {totalIndexed.toLocaleString()} {unitLabel}
-          </span>{' '}
-          <span style={{ color: 'var(--color-text-tertiary)' }}>
-            ({rangeLabel})
-          </span>{' '}
-          <span style={{ color: 'var(--color-text-tertiary)' }}>
-            · Still indexing…
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, color: 'var(--color-warning)', marginBottom: 4 }}>
+          <span>
+            Indexed{' '}
+            <span key={totalIndexed} className="sync-bump">
+              {progressLabel}
+            </span>{' '}
+            <span style={{ color: 'var(--color-text-tertiary)' }}>
+              ({rangeLabel})
+            </span>{' '}
+            <span style={{ color: 'var(--color-text-tertiary)' }}>
+              · Still indexing…
+            </span>
           </span>
+          <button
+            type="button"
+            onClick={() => { void cancelSync(connectorId).then(() => onSyncTriggered()).catch(() => {}); }}
+            style={{
+              fontSize: 9, padding: '1px 6px',
+              background: 'transparent',
+              color: 'var(--color-error)',
+              border: '1px solid var(--color-error)',
+              borderRadius: 3, cursor: 'pointer',
+            }}
+          >Cancel</button>
         </div>
         <div style={{ fontSize: 10.5, color: 'var(--color-text-tertiary)' }}>
-          Deep Research available now · results improve as more {unitLabel} are indexed
+          Retrieval available now · results improve as more {unitLabel} are indexed
         </div>
       </div>
     );
@@ -1076,9 +1102,28 @@ function DataSourcesSection() {
       {/* Connected sources */}
       {connected.length > 0 && (
         <section>
-          <div className="hud-label mb-2 flex items-center gap-2">
-            <span style={{ display: 'inline-block', width: 6, height: 6, borderRadius: 999, background: 'var(--color-success)' }} />
-            Connected · {connected.length}
+          <div className="hud-label mb-2 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span style={{ display: 'inline-block', width: 6, height: 6, borderRadius: 999, background: 'var(--color-success)' }} />
+              Connected · {connected.length}
+            </div>
+            <button
+              type="button"
+              disabled={connectorActionsBusy}
+              onClick={() => {
+                if (!window.confirm('Re-index all connected data sources from scratch?')) return;
+                void reindexAllConnectors().then(() => { loadConnectors(); loadSyncStatuses(); }).catch(() => {});
+              }}
+              style={{
+                fontSize: 10, padding: '2px 8px',
+                background: 'transparent',
+                color: 'var(--color-text-secondary)',
+                border: '1px solid var(--color-border)',
+                borderRadius: 4, cursor: connectorActionsBusy ? 'default' : 'pointer',
+              }}
+            >
+              Re-index All
+            </button>
           </div>
           <div className="flex flex-col gap-2">
           {connected.map((c) => {
@@ -1348,364 +1393,34 @@ interface MessagingChannelConfig {
 
 const MESSAGING_CHANNELS: MessagingChannelConfig[] = [
   {
-    type: 'slack',
-    name: 'Slack',
-    icon: '#',
-    description: 'DM your agent in any Slack workspace',
+    type: 'telegram',
+    name: 'Telegram',
+    icon: '✈️',
+    description: 'Bidirectional Telegram chat synced live with your Web UI threads',
     setupSteps: [
-      '1. Go to api.slack.com/apps \u2192 click "Create New App" \u2192 choose "From an app manifest"',
-      '2. Select your workspace. When asked for the manifest format, choose JSON. Then paste the manifest below (click "Copy" to copy it):',
-      'COPYABLE:{"display_information":{"name":"OpenJarvis"},"features":{"app_home":{"home_tab_enabled":true,"messages_tab_enabled":true,"messages_tab_read_only_enabled":false},"bot_user":{"display_name":"OpenJarvis","always_online":true}},"oauth_config":{"scopes":{"bot":["chat:write","im:write","im:read","im:history","mpim:read","mpim:history","users:read","channels:read","channels:history","channels:join","groups:read","groups:history","app_mentions:read"]}},"settings":{"event_subscriptions":{"bot_events":["message.im"]},"socket_mode_enabled":true}}',
-      '3. Click "Next" \u2192 review the summary \u2192 click "Create". Then go to "Install App" in the left sidebar \u2192 click "Install to Workspace" \u2192 click "Allow"',
-      '4. In the left sidebar, click "OAuth & Permissions". Copy the "Bot User OAuth Token" (starts with xoxb-...)',
-      '5. In the left sidebar, click "Basic Information" \u2192 scroll to "App-Level Tokens" \u2192 click "Generate Token and Scopes" \u2192 name it "socket" \u2192 click "Add Scope" \u2192 select "connections:write" \u2192 click "Generate" \u2192 copy the token (starts with xapp-...)',
-      '6. (Optional) Still in "Basic Information", scroll to "Display Information" \u2192 upload the OpenJarvis icon as the app icon',
-      '7. Paste both tokens below and click Connect',
+      '1. Open @BotFather in Telegram, send /newbot, and copy the Bot Token.',
+      '2. Message @userinfobot to get your numeric Chat ID (required so only you can access your assistant).',
+      '3. Paste your Bot Token and Allowed Chat IDs below, then click Connect.',
     ],
     fields: [
-      { key: 'bot_token', label: 'Bot Token', placeholder: 'xoxb-...', type: 'password', required: true },
-      { key: 'app_token', label: 'App Token', placeholder: 'xapp-...', type: 'password', required: true },
+      { key: 'bot_token', label: 'Bot Token', placeholder: '123456789:AAH...', type: 'password', required: true },
+      { key: 'allowed_chat_ids', label: 'Allowed Chat IDs (comma-separated, required)', placeholder: '123456789', type: 'text', required: true },
     ],
-    activeLabel: () => 'Connected to Slack',
-    howToUse: () => 'Open Slack and DM @OpenJarvis to talk to your agent.',
+    activeLabel: (cfg) =>
+      cfg.bot_username ? `Connected as @${String(cfg.bot_username)}` : 'Connected to Telegram',
+    howToUse: (cfg) =>
+      cfg.bot_username
+        ? `Message @${String(cfg.bot_username)} on Telegram. Supports /model, /new, and /extract.`
+        : 'Message your Telegram bot. Supports /model, /new, and /extract.',
   },
 ];
-
-// SendBlue wizard — simplified for standalone page
-function SendBlueSection({
-  agentId,
-  binding,
-  onDone,
-  onRemove,
-}: {
-  agentId: string;
-  binding?: ChannelBinding;
-  onDone: () => void;
-  onRemove: (id: string) => void;
-}) {
-  const [step, setStep] = useState(0);
-  const [apiKey, setApiKey] = useState('');
-  const [apiSecret, setApiSecret] = useState('');
-  const [phone, setPhone] = useState('');
-  const [webhookUrl, setWebhookUrl] = useState('');
-  const [webhookStatus, setWebhookStatus] = useState<'idle' | 'registering' | 'done' | 'error'>('idle');
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
-  const [health, setHealth] = useState<any>(null);
-
-  useEffect(() => {
-    if (binding) {
-      sendblueHealth().then(setHealth).catch(() => {});
-    }
-  }, [agentId, binding]);
-
-  const registerWebhook = async () => {
-    if (!webhookUrl.trim()) return;
-    setWebhookStatus('registering');
-    try {
-      const url = webhookUrl.trim().replace(/\/+$/, '') + '/v1/channels/sendblue/webhook';
-      await sendblueRegisterWebhook(apiKey.trim(), apiSecret.trim(), url);
-      setWebhookStatus('done');
-    } catch {
-      setWebhookStatus('error');
-    }
-  };
-
-  if (binding) {
-    const cfg = (binding.config || {}) as Record<string, unknown>;
-    return (
-      <div style={{
-        background: 'var(--color-bg-secondary)',
-        border: '1px solid color-mix(in srgb, var(--color-success) 22%, transparent)',
-        borderRadius: 8, marginBottom: 10,
-        overflow: 'hidden',
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', padding: '12px 14px' }}>
-          <span style={{ fontSize: 18, marginRight: 10 }}>{'\uD83D\uDCF1'}</span>
-          <div style={{ flex: 1 }}>
-            <div style={{ fontWeight: 600, fontSize: 13 }}>iMessage + SMS</div>
-            <div style={{ fontSize: 11, color: 'var(--color-success)' }}>
-              Active &mdash; text {(cfg.phone_number as string) || 'your number'} to chat
-            </div>
-          </div>
-          <button
-            onClick={() => onRemove(binding.id)}
-            style={{
-              fontSize: 10, padding: '2px 8px',
-              background: 'transparent',
-              color: 'var(--color-text-secondary)',
-              border: '1px solid var(--color-border)',
-              borderRadius: 4, cursor: 'pointer',
-            }}
-          >Remove</button>
-        </div>
-        {health && (
-          <div style={{
-            borderTop: '1px solid var(--color-border)',
-            padding: '8px 14px', fontSize: 11,
-            color: 'var(--color-text-secondary)',
-          }}>
-            Webhook: {health.webhook_registered ? 'registered' : 'not registered'}
-            {health.phone_number && ` \u2022 ${health.phone_number}`}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  const inputStyle: React.CSSProperties = {
-    width: '100%', padding: '6px 10px',
-    background: 'var(--color-bg)', border: '1px solid var(--color-border)',
-    borderRadius: 4, color: 'var(--color-text)', fontSize: 12,
-    boxSizing: 'border-box',
-  };
-
-  // Not active — setup wizard
-  const steps = [
-    {
-      title: 'Get SendBlue API keys',
-      content: (
-        <div>
-          <div style={{ fontSize: 12, marginBottom: 8 }}>
-            SendBlue lets your agent send and receive iMessages and SMS. You need an account and API credentials.
-          </div>
-          <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-            <a
-              href="https://sendblue.co"
-              target="_blank"
-              rel="noopener noreferrer"
-              style={{ color: 'var(--color-accent)', fontSize: 12, textDecoration: 'underline' }}
-            >
-              1. Sign up at sendblue.co &rarr;
-            </a>
-          </div>
-          <div style={{ marginBottom: 8 }}>
-            <a
-              href="https://dashboard.sendblue.co/api-credentials"
-              target="_blank"
-              rel="noopener noreferrer"
-              style={{ color: 'var(--color-accent)', fontSize: 12, textDecoration: 'underline' }}
-            >
-              2. Go to your API Credentials page &rarr;
-            </a>
-          </div>
-          <div style={{ fontSize: 11, color: 'var(--color-text-secondary)', marginBottom: 6 }}>
-            Copy the "API Key" and "API Secret" from the credentials page and paste them below.
-          </div>
-          <input value={apiKey} onChange={(e) => setApiKey(e.target.value)}
-            placeholder="API Key" style={{ ...inputStyle, marginTop: 4 }} />
-          <input value={apiSecret} onChange={(e) => setApiSecret(e.target.value)}
-            placeholder="API Secret" type="password" style={{ ...inputStyle, marginTop: 4 }} />
-        </div>
-      ),
-      canAdvance: apiKey.trim() && apiSecret.trim(),
-    },
-    {
-      title: 'Enter your phone number',
-      content: (
-        <div>
-          <div style={{ fontSize: 12, marginBottom: 8 }}>
-            Which phone number should SendBlue use? This is the number people will text to reach your agent.
-          </div>
-          <input value={phone} onChange={(e) => setPhone(e.target.value)}
-            placeholder="+1XXXXXXXXXX" style={inputStyle} />
-        </div>
-      ),
-      canAdvance: phone.trim().length >= 10,
-    },
-    {
-      title: 'Set up webhook (ngrok tunnel)',
-      content: (
-        <div>
-          <div style={{ fontSize: 12, marginBottom: 8 }}>
-            SendBlue needs a public URL to send incoming messages to your local server. Use ngrok to create a tunnel.
-          </div>
-          <div style={{
-            fontSize: 11, lineHeight: 1.6,
-            color: 'var(--color-text-secondary)',
-            padding: '8px 10px', marginBottom: 10,
-            background: 'var(--color-bg-secondary)',
-            borderRadius: 6,
-            borderLeft: '3px solid var(--color-accent, var(--color-accent-purple))',
-          }}>
-            <div><strong>1.</strong> Open a terminal and run: <code style={{ color: 'var(--color-accent)', background: 'var(--color-bg)', padding: '1px 4px', borderRadius: 3 }}>ngrok http 8000</code></div>
-            <div style={{ marginTop: 4 }}><strong>2.</strong> Copy the <code style={{ color: 'var(--color-accent)', background: 'var(--color-bg)', padding: '1px 4px', borderRadius: 3 }}>https://</code> forwarding URL (e.g. https://abc123.ngrok.io)</div>
-            <div style={{ marginTop: 4 }}><strong>3.</strong> Paste it below and click "Register Webhook"</div>
-          </div>
-          <div style={{ display: 'flex', gap: 6 }}>
-            <input
-              value={webhookUrl}
-              onChange={(e) => { setWebhookUrl(e.target.value); setWebhookStatus('idle'); }}
-              placeholder="https://abc123.ngrok-free.app"
-              style={{ ...inputStyle, flex: 1 }}
-            />
-            <button
-              onClick={registerWebhook}
-              disabled={!webhookUrl.trim() || webhookStatus === 'registering'}
-              style={{
-                fontSize: 11, padding: '6px 12px', whiteSpace: 'nowrap',
-                background: webhookStatus === 'done' ? 'var(--color-success)' : 'var(--color-accent-purple)',
-                color: 'var(--color-on-accent)', border: 'none', borderRadius: 4,
-                cursor: 'pointer', fontWeight: 600,
-                opacity: !webhookUrl.trim() || webhookStatus === 'registering' ? 0.5 : 1,
-              }}
-            >
-              {webhookStatus === 'registering' ? 'Registering...'
-                : webhookStatus === 'done' ? 'Registered!'
-                : webhookStatus === 'error' ? 'Retry'
-                : 'Register Webhook'}
-            </button>
-          </div>
-          {webhookStatus === 'done' && (
-            <div style={{ fontSize: 11, color: 'var(--color-success)', marginTop: 6 }}>
-              Webhook registered! Incoming texts will be forwarded to your agent.
-            </div>
-          )}
-          {webhookStatus === 'error' && (
-            <div style={{ fontSize: 11, color: 'var(--color-error)', marginTop: 6 }}>
-              Failed to register webhook. Check your ngrok URL and SendBlue credentials.
-            </div>
-          )}
-          <div style={{ fontSize: 10, color: 'var(--color-text-tertiary)', marginTop: 8 }}>
-            Don't have ngrok? <a href="https://ngrok.com/download" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--color-accent)', textDecoration: 'underline' }}>Download it free</a>. You can also skip this step and register the webhook later.
-          </div>
-        </div>
-      ),
-      canAdvance: true, // webhook is optional — user can skip
-    },
-  ];
-
-  const handleFinish = async () => {
-    setLoading(true);
-    setError('');
-    try {
-      await bindAgentChannel(agentId, 'sendblue', {
-        api_key: apiKey.trim(),
-        api_secret: apiSecret.trim(),
-        phone_number: phone.trim(),
-      });
-      // If webhook was registered in the wizard, that's already done.
-      // If not, try a best-effort registration with the provided URL.
-      if (webhookUrl.trim() && webhookStatus !== 'done') {
-        try {
-          const url = webhookUrl.trim().replace(/\/+$/, '') + '/v1/channels/sendblue/webhook';
-          await sendblueRegisterWebhook(apiKey.trim(), apiSecret.trim(), url);
-        } catch { /* */ }
-      }
-      onDone();
-      setStep(0);
-      setApiKey('');
-      setApiSecret('');
-      setPhone('');
-      setWebhookUrl('');
-      setWebhookStatus('idle');
-    } catch (err: any) {
-      setError(err.message || 'Failed to connect');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  return (
-    <div style={{
-      background: 'var(--color-bg-secondary)',
-      border: '1px dashed var(--color-border)',
-      borderRadius: 8, marginBottom: 10,
-      overflow: 'hidden',
-    }}>
-      <div
-        style={{
-          display: 'flex', alignItems: 'center',
-          padding: '12px 14px', cursor: 'pointer',
-        }}
-        onClick={() => setStep(step === 0 && !apiKey ? -1 : 0)}
-      >
-        <span style={{ fontSize: 18, marginRight: 10 }}>{'\uD83D\uDCF1'}</span>
-        <div style={{ flex: 1 }}>
-          <div style={{ fontWeight: 600, fontSize: 13 }}>iMessage + SMS (SendBlue)</div>
-          <div style={{ fontSize: 11, color: 'var(--color-text-secondary)' }}>
-            Let people text your agent from any phone
-          </div>
-        </div>
-        <span style={{ color: 'var(--color-accent-purple)', fontSize: 11, fontWeight: 500 }}>
-          {step >= 0 ? 'Set Up' : '+ Add'}
-        </span>
-      </div>
-
-      {step >= 0 && (
-        <div style={{ borderTop: '1px solid var(--color-border)', padding: 14 }}>
-          {/* Step indicator */}
-          <div style={{ display: 'flex', gap: 4, marginBottom: 12 }}>
-            {steps.map((_, i) => (
-              <div
-                key={i}
-                style={{
-                  flex: 1, height: 3, borderRadius: 2,
-                  background: i <= step ? 'var(--color-accent-purple)' : 'var(--color-border)',
-                }}
-              />
-            ))}
-          </div>
-
-          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
-            {steps[step]?.title}
-          </div>
-          {steps[step]?.content}
-
-          {error && (
-            <div style={{ fontSize: 11, color: 'var(--color-error)', marginTop: 6 }}>{error}</div>
-          )}
-
-          <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-            {step > 0 && (
-              <button
-                onClick={() => setStep(step - 1)}
-                style={{
-                  fontSize: 12, padding: '6px 16px',
-                  background: 'var(--color-bg)',
-                  color: 'var(--color-text-secondary)',
-                  border: '1px solid var(--color-border)',
-                  borderRadius: 5, cursor: 'pointer',
-                }}
-              >Back</button>
-            )}
-            {step < steps.length - 1 ? (
-              <button
-                onClick={() => setStep(step + 1)}
-                disabled={!steps[step]?.canAdvance}
-                style={{
-                  fontSize: 12, padding: '6px 16px',
-                  background: 'var(--color-accent-purple)', color: 'var(--color-on-accent)',
-                  border: 'none', borderRadius: 5,
-                  cursor: 'pointer', fontWeight: 600,
-                  opacity: steps[step]?.canAdvance ? 1 : 0.5,
-                }}
-              >Next</button>
-            ) : (
-              <button
-                onClick={handleFinish}
-                disabled={loading || !steps[step]?.canAdvance}
-                style={{
-                  fontSize: 12, padding: '6px 16px',
-                  background: 'var(--color-accent-purple)', color: 'var(--color-on-accent)',
-                  border: 'none', borderRadius: 5,
-                  cursor: 'pointer', fontWeight: 600,
-                  opacity: loading || !steps[step]?.canAdvance ? 0.5 : 1,
-                }}
-              >{loading ? 'Connecting...' : 'Connect'}</button>
-            )}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
 
 function MessagingSection({ agentId }: { agentId: string }) {
   const [bindings, setBindings] = useState<ChannelBinding[]>([]);
   const [setupType, setSetupType] = useState<string | null>(null);
   const [formValues, setFormValues] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
+  const [setupError, setSetupError] = useState('');
 
   const loadBindings = useCallback(() => {
     fetchAgentChannels(agentId).then(setBindings).catch(() => setBindings([]));
@@ -1720,6 +1435,7 @@ function MessagingSection({ agentId }: { agentId: string }) {
     const missing = ch.fields.filter((f) => f.required && !formValues[f.key]?.trim());
     if (missing.length > 0) return;
     setLoading(true);
+    setSetupError('');
     try {
       const config: Record<string, string> = {};
       for (const f of ch.fields) {
@@ -1730,7 +1446,9 @@ function MessagingSection({ agentId }: { agentId: string }) {
       setSetupType(null);
       setFormValues({});
       loadBindings();
-    } catch { /* */ } finally { setLoading(false); }
+    } catch (err: any) {
+      setSetupError(err?.message || 'Failed to connect channel');
+    } finally { setLoading(false); }
   };
 
   const handleRemove = async (bindingId: string) => {
@@ -1750,15 +1468,11 @@ function MessagingSection({ agentId }: { agentId: string }) {
 
   return (
     <div>
-      {/* SendBlue */}
-      <SendBlueSection
-        agentId={agentId}
-        binding={bindings.find((b) => b.channel_type === 'sendblue')}
-        onDone={loadBindings}
-        onRemove={(id) => { unbindAgentChannel(agentId, id).then(loadBindings).catch(() => {}); }}
-      />
-
-      {/* Other messaging channels */}
+      {setupError && (
+        <div style={{ fontSize: 12, color: 'var(--color-error)', marginBottom: 10 }}>
+          {setupError}
+        </div>
+      )}
       {MESSAGING_CHANNELS.map((ch) => {
         const binding = bindings.find((b) => b.channel_type === ch.type);
         const cfg = (binding?.config || {}) as Record<string, unknown>;
@@ -1936,6 +1650,13 @@ function MemorySection() {
   const [storeResult, setStoreResult] = useState('');
   const [storeError, setStoreError] = useState('');
 
+  // Remembered Facts & Stored Documents
+  const [facts, setFacts] = useState<MemoryFact[]>([]);
+  const [newFactText, setNewFactText] = useState('');
+  const [addingFact, setAddingFact] = useState(false);
+  const [factError, setFactError] = useState('');
+  const [documents, setDocuments] = useState<MemoryDocument[]>([]);
+
   const statsInterval = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadStats = useCallback(() => {
@@ -1945,7 +1666,44 @@ function MemorySection() {
         setStats(null);
         setStatsError(error instanceof Error && error.message ? error.message : 'Could not reach memory backend');
       });
+    fetchMemoryFacts().then(setFacts).catch(() => {});
+    fetchMemoryDocuments(30).then(setDocuments).catch(() => {});
   }, []);
+
+  const handleAddFact = async () => {
+    if (!newFactText.trim()) return;
+    setAddingFact(true);
+    setFactError('');
+    try {
+      await addMemoryFact(newFactText.trim());
+      setNewFactText('');
+      loadStats();
+    } catch (err: any) {
+      setFactError(err?.message || 'Failed to add fact');
+    } finally {
+      setAddingFact(false);
+    }
+  };
+
+  const handleDeleteFact = async (factId: string) => {
+    try {
+      await deleteMemoryFact(factId);
+      setFacts((prev) => prev.filter((f) => f.id !== factId));
+      loadStats();
+    } catch (err: any) {
+      setFactError(err?.message || 'Failed to delete fact');
+    }
+  };
+
+  const handleDeleteDocument = async (docId: string) => {
+    try {
+      await deleteMemoryDocument(docId);
+      setDocuments((prev) => prev.filter((d) => d.id !== docId));
+      loadStats();
+    } catch {
+      // ignore
+    }
+  };
 
   useEffect(() => {
     loadStats();
@@ -2068,6 +1826,7 @@ function MemorySection() {
                   }} />
                   <span className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
                     {stats.backend} &middot; {stats.entries.toLocaleString()} {stats.entries === 1 ? 'chunk' : 'chunks'}
+                    {' '}&middot; {(stats.facts ?? facts.length).toLocaleString()} {(stats.facts ?? facts.length) === 1 ? 'fact' : 'facts'}
                   </span>
                 </div>
               ) : (
@@ -2285,6 +2044,152 @@ function MemorySection() {
           )}
         </div>
       </div>
+
+      {/* Remembered Facts CRUD */}
+      <div
+        className="rounded-xl p-5"
+        style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)' }}
+      >
+        <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center gap-2">
+            <Sparkles size={14} style={{ color: 'var(--color-accent-purple)' }} />
+            <h3 className="text-sm font-semibold" style={{ color: 'var(--color-text)' }}>
+              Remembered Facts ({facts.length})
+            </h3>
+          </div>
+          <span className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
+            Injected into chat when Memory is ON
+          </span>
+        </div>
+        <div className="flex gap-2 mb-3">
+          <input
+            value={newFactText}
+            onChange={(e) => setNewFactText(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') handleAddFact(); }}
+            placeholder="Add a durable fact (e.g. Prefers concise Python examples)..."
+            className="flex-1 text-sm px-3 py-2 rounded-lg outline-none"
+            style={{
+              background: 'var(--color-bg)',
+              border: '1px solid var(--color-border)',
+              color: 'var(--color-text)',
+            }}
+          />
+          <button
+            type="button"
+            onClick={handleAddFact}
+            disabled={addingFact || !newFactText.trim()}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-50"
+            style={{
+              background: 'var(--color-accent-purple)',
+              color: 'var(--color-on-accent)',
+            }}
+          >
+            <Plus size={13} />
+            Add Fact
+          </button>
+        </div>
+        {factError && (
+          <p className="text-xs mb-2 font-medium" style={{ color: 'var(--color-error)' }}>{factError}</p>
+        )}
+        {facts.length === 0 ? (
+          <p className="text-xs py-3 text-center" style={{ color: 'var(--color-text-tertiary)' }}>
+            No remembered facts yet. Add one above or extract facts from a chat thread.
+          </p>
+        ) : (
+          <div className="space-y-1.5 max-h-64 overflow-y-auto">
+            {facts.map((f) => (
+              <div
+                key={f.id}
+                className="flex items-center justify-between gap-3 rounded-lg px-3 py-2"
+                style={{
+                  background: 'var(--color-bg)',
+                  border: '1px solid var(--color-border-subtle)',
+                }}
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs leading-snug" style={{ color: 'var(--color-text)' }}>{f.text}</p>
+                  {f.source && (
+                    <span className="text-[10px]" style={{ color: 'var(--color-text-tertiary)' }}>
+                      source: {f.source}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleDeleteFact(f.id)}
+                  title="Delete fact"
+                  aria-label={`Delete fact ${f.text}`}
+                  className="p-1 rounded cursor-pointer transition-colors shrink-0"
+                  style={{ color: 'var(--color-text-tertiary)' }}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Stored Documents */}
+      {documents.length > 0 && (
+        <div
+          className="rounded-xl p-5"
+          style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)' }}
+        >
+          <div className="flex items-center justify-between mb-3">
+            <div className="flex items-center gap-2">
+              <FileText size={14} style={{ color: 'var(--color-accent-purple)' }} />
+              <h3 className="text-sm font-semibold" style={{ color: 'var(--color-text)' }}>
+                Stored Documents ({documents.length})
+              </h3>
+            </div>
+          </div>
+          <div className="space-y-1.5 max-h-64 overflow-y-auto">
+            {documents.map((doc) => (
+              <div
+                key={doc.id}
+                className="flex items-start justify-between gap-3 rounded-lg px-3 py-2"
+                style={{
+                  background: 'var(--color-bg)',
+                  border: '1px solid var(--color-border-subtle)',
+                }}
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs leading-snug line-clamp-2" style={{ color: 'var(--color-text)' }}>
+                    {doc.content}
+                  </p>
+                  <div className="flex items-center gap-2 mt-1">
+                    <span className="text-[10px]" style={{ color: 'var(--color-text-tertiary)' }}>
+                      {doc.source || 'manual'}
+                    </span>
+                    {doc.has_embedding && (
+                      <span
+                        className="text-[10px] px-1.5 py-0.5 rounded"
+                        style={{
+                          background: 'var(--color-accent-purple-subtle)',
+                          color: 'var(--color-accent-purple)',
+                        }}
+                      >
+                        embedded
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleDeleteDocument(doc.id)}
+                  title="Delete document"
+                  aria-label="Delete stored document"
+                  className="p-1 rounded cursor-pointer shrink-0"
+                  style={{ color: 'var(--color-text-tertiary)' }}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

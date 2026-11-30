@@ -175,21 +175,19 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
         and (not request_body.stream or bool(getattr(agent, "_tools", None)))
     )
 
-    # Inject memory context into messages before dispatching
+    # Inject unified two-stage memory & knowledge context BEFORE dispatching to
+    # the chat engine (strictly outside energy_monitor.sample()).
     config = getattr(request.app.state, "config", None)
     memory_backend = getattr(request.app.state, "memory_backend", None)
-    if (
-        config is not None
-        and config.agent.context_from_memory
-        and request_body.messages
-    ):
+    retrieval_provenance = None
+
+    effective_memory_enabled = (
+        request_body.memory_enabled
+        if request_body.memory_enabled is not None
+        else (bool(config.agent.context_from_memory) if config is not None else True)
+    )
+    if effective_memory_enabled and request_body.messages:
         try:
-            from openjarvis.tools.storage.context import ContextConfig, inject_context
-
-            memory_service = getattr(request.app.state, "memory_service", None)
-            facts = memory_service.list_facts() if memory_service is not None else []
-
-            # Extract query from the last user message
             query_text = ""
             for m in reversed(request_body.messages):
                 if m.role == "user" and m.content:
@@ -197,55 +195,70 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
                     break
 
             if query_text:
-                messages = _to_messages(request_body.messages)
-                # Direct engine paths need the server identity folded into
-                # memory here so adapters receive one leading system message.
-                # Agent paths build that same identity in BaseAgent; injecting
-                # it at both layers duplicates the prompt around memory.
-                if not use_server_agent:
-                    messages = _ensure_identity_prompt(messages, config)
-                ctx_cfg = ContextConfig(
-                    top_k=config.memory.context_top_k,
-                    min_score=config.memory.context_min_score,
-                    max_context_tokens=config.memory.context_max_tokens,
-                )
-                enriched = inject_context(
-                    query_text,
-                    messages,
-                    memory_backend,
-                    config=ctx_cfg,
-                    facts=facts,
-                )
-                # Rebuild after identity/context merging so downstream engine
-                # adapters always receive exactly one system message.
-                from openjarvis.server.models import ChatMessage
+                retriever = getattr(request.app.state, "unified_retriever", None)
+                if retriever is None:
+                    from openjarvis.memory.unified_retriever import UnifiedRetriever
 
-                new_msgs = []
-                for msg in enriched:
-                    new_msgs.append(
-                        ChatMessage(
-                            role=msg.role.value,
-                            content=msg.content,
-                            name=msg.name,
-                            tool_calls=[
-                                {
-                                    "id": tool_call.id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": tool_call.name,
-                                        "arguments": tool_call.arguments,
-                                    },
-                                }
-                                for tool_call in (msg.tool_calls or [])
-                            ]
-                            or None,
-                            tool_call_id=getattr(msg, "tool_call_id", None),
-                        )
+                    fact_store = getattr(request.app.state, "fact_store", None)
+                    retriever = UnifiedRetriever(
+                        memory_store=memory_backend,
+                        fact_store=fact_store,
                     )
-                request_body.messages = new_msgs
+                    request.app.state.unified_retriever = retriever
+
+                bundle = await asyncio.to_thread(
+                    retriever.retrieve,
+                    query_text,
+                    memory_enabled=True,
+                )
+                if bundle.provenance.get("chunk_count") or bundle.provenance.get("fact_count"):
+                    retrieval_provenance = bundle.provenance
+
+                if bundle.system_context:
+                    messages = _to_messages(request_body.messages)
+                    if not use_server_agent and config is not None:
+                        messages = _ensure_identity_prompt(messages, config)
+
+                    from openjarvis.core.types import Message as CoreMessage
+                    from openjarvis.core.types import Role as CoreRole
+
+                    if messages and messages[0].role == CoreRole.SYSTEM:
+                        merged = f"{messages[0].content}\n\n{bundle.system_context}".strip()
+                        messages[0] = CoreMessage(role=CoreRole.SYSTEM, content=merged)
+                    else:
+                        messages.insert(
+                            0,
+                            CoreMessage(role=CoreRole.SYSTEM, content=bundle.system_context),
+                        )
+
+                    from openjarvis.server.models import ChatMessage
+
+                    new_msgs = []
+                    for msg in messages:
+                        new_msgs.append(
+                            ChatMessage(
+                                role=msg.role.value,
+                                content=msg.content,
+                                name=msg.name,
+                                tool_calls=[
+                                    {
+                                        "id": tool_call.id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": tool_call.name,
+                                            "arguments": tool_call.arguments,
+                                        },
+                                    }
+                                    for tool_call in (msg.tool_calls or [])
+                                ]
+                                or None,
+                                tool_call_id=getattr(msg, "tool_call_id", None),
+                            )
+                        )
+                    request_body.messages = new_msgs
         except Exception:
             logging.getLogger("openjarvis.server").debug(
-                "Memory context injection failed",
+                "Unified memory context injection failed",
                 exc_info=True,
             )
 
@@ -303,7 +316,8 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
                 complexity_info,
                 app_config=config,
                 bus=getattr(request.app.state, "bus", None),
-                memory_service=getattr(request.app.state, "memory_service", None),
+                memory_service=None,
+                openjarvis_context=retrieval_provenance,
             )
         if use_server_agent:
             return await _handle_agent_stream(
@@ -313,7 +327,8 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
                 complexity_info,
                 trace_store=getattr(request.app.state, "trace_store", None),
                 bus=getattr(request.app.state, "bus", None),
-                memory_service=getattr(request.app.state, "memory_service", None),
+                memory_service=None,
+                openjarvis_context=retrieval_provenance,
             )
         return await _handle_stream(
             engine,
@@ -323,7 +338,8 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
             trace_store=getattr(request.app.state, "trace_store", None),
             app_config=config,
             bus=getattr(request.app.state, "bus", None),
-            memory_service=getattr(request.app.state, "memory_service", None),
+            memory_service=None,
+            openjarvis_context=retrieval_provenance,
         )
 
     # Non-streaming: use agent if available, otherwise direct engine call.
@@ -368,14 +384,8 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
             app_config=config,
         )
 
-    # Hand the completed exchange to the background memory service.
-    _remember_exchange(
-        getattr(request.app.state, "memory_service", None),
-        query_text_for_complexity,
-        response,
-        bus=getattr(request.app.state, "bus", None),
-        source="server.chat",
-    )
+    if retrieval_provenance is not None:
+        response.openjarvis_context = retrieval_provenance
     return response
 
 
@@ -396,26 +406,9 @@ def _record_completed_exchange(
     bus=None,
     source: str = "server.chat",
 ) -> None:
-    """Publish or submit a completed exchange without blocking a reply."""
-    if not user_text:
-        return
-    try:
-        if bus is not None:
-            from openjarvis.memory import publish_completed_exchange
-
-            publish_completed_exchange(
-                bus,
-                user_text,
-                assistant_text,
-                source=source,
-            )
-        elif memory_service is not None:
-            memory_service.submit(user_text, assistant_text)
-    except Exception:  # noqa: BLE001 — memory is best-effort, never fail a reply
-        logging.getLogger("openjarvis.server").debug(
-            "Memory submit failed",
-            exc_info=True,
-        )
+    """Silent per-turn extraction is disabled; extraction is on-demand only."""
+    del memory_service, user_text, assistant_text, bus, source
+    return None
 
 
 def _remember_exchange(
@@ -746,6 +739,7 @@ async def _handle_agent_stream(
     trace_store=None,
     bus=None,
     memory_service=None,
+    openjarvis_context=None,
 ):
     """Run the configured agent and stream tokens, reasoning, and tool events live via SSE.
 
@@ -943,6 +937,8 @@ async def _handle_agent_stream(
             audio_meta = response.choices[0].message.audio if response.choices else None
             if audio_meta is not None:
                 finish_data["audio"] = audio_meta.model_dump()
+            if openjarvis_context is not None:
+                finish_data["openjarvis_context"] = openjarvis_context
             yield f"data: {_json.dumps(finish_data)}\n\n"
 
             _record_completed_exchange(
@@ -978,6 +974,7 @@ async def _handle_stream_tools(
     app_config=None,
     bus=None,
     memory_service=None,
+    openjarvis_context=None,
 ):
     """Stream a raw OpenAI-compat function-calling response via SSE.
 
@@ -1081,6 +1078,8 @@ async def _handle_stream_tools(
         finish_dict["telemetry"]["engine"] = telemetry_engine
         if complexity_info is not None:
             finish_dict["complexity"] = complexity_info.model_dump()
+        if openjarvis_context is not None:
+            finish_dict["openjarvis_context"] = openjarvis_context
         yield f"data: {_json.dumps(finish_dict)}\n\n"
         if full_content:
             _record_completed_exchange(
@@ -1109,6 +1108,7 @@ async def _handle_stream(
     app_config=None,
     bus=None,
     memory_service=None,
+    openjarvis_context=None,
 ):
     """Stream response using SSE format.
 
@@ -1419,6 +1419,8 @@ async def _handle_stream(
 
         if complexity_info is not None:
             finish_dict["complexity"] = complexity_info.model_dump()
+        if openjarvis_context is not None:
+            finish_dict["openjarvis_context"] = openjarvis_context
 
         yield f"data: {_json.dumps(finish_dict)}\n\n"
         yield "data: [DONE]\n\n"

@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from openjarvis.core.types import Message, Role
 
@@ -27,6 +27,19 @@ _DEFAULT_SYSTEM_PROMPT = (
     "and anything the assistant said about itself.\n\n"
     "Respond with ONLY a JSON array of short fact strings (each under 200 "
     "characters). If there is nothing worth remembering, respond with []."
+)
+
+_OPERATIONS_SYSTEM_PROMPT = (
+    "You maintain a list of durable, long-term facts about the user. "
+    "Given the existing remembered facts (each with an id) and recent conversation turns, "
+    "decide what to ADD, UPDATE, or leave unchanged (NOOP). "
+    "Only record stable user preferences, identity, goals, ongoing projects, constraints, "
+    "or relationships. Ignore transient task details and assistant self-descriptions.\n\n"
+    "Respond with ONLY a JSON array of objects, each with:\n"
+    '  {"op": "ADD", "text": "<short fact under 200 chars>"}\n'
+    '  {"op": "UPDATE", "id": "<existing_fact_id>", "text": "<updated fact under 200 chars>"}\n'
+    '  {"op": "NOOP", "id": "<existing_fact_id>", "text": "<unchanged fact>"}\n'
+    "If nothing new or changed is worth remembering, respond with []."
 )
 
 
@@ -89,6 +102,115 @@ class FactExtractor:
             content = str(result)
 
         return self._parse(content)
+
+    def extract_operations(
+        self,
+        turns: Sequence[Dict[str, str]],
+        existing_facts: Sequence[Any] = (),
+        *,
+        task_type: str = "extraction",
+    ) -> List[Dict[str, Any]]:
+        """Extract structured ADD/UPDATE/NOOP operations from conversation turns.
+
+        Never raises; returns ``[]`` on failure or unparseable output.
+        """
+        transcript_lines: List[str] = []
+        for turn in turns:
+            role = str(turn.get("role", "user")).strip().capitalize()
+            content = str(turn.get("content", "")).strip()
+            if content:
+                transcript_lines.append(f"{role}: {content}")
+        if not transcript_lines:
+            return []
+
+        existing_lines: List[str] = []
+        valid_ids: set[str] = set()
+        for fact in existing_facts:
+            fid = getattr(fact, "id", None) or (
+                fact.get("id") if isinstance(fact, dict) else ""
+            )
+            ftext = getattr(fact, "text", None) or (
+                fact.get("text") if isinstance(fact, dict) else ""
+            )
+            if fid and ftext:
+                valid_ids.add(str(fid))
+                existing_lines.append(f"- [{fid}] {ftext}")
+
+        user_prompt = "Existing facts:\n"
+        user_prompt += "\n".join(existing_lines) if existing_lines else "(none)"
+        user_prompt += "\n\nRecent conversation turns:\n" + "\n".join(transcript_lines)
+
+        messages = [
+            Message(role=Role.SYSTEM, content=_OPERATIONS_SYSTEM_PROMPT),
+            Message(role=Role.USER, content=user_prompt),
+        ]
+
+        try:
+            gen_kwargs: Dict[str, Any] = {
+                "model": self._model,
+                "temperature": self._temperature,
+                "max_tokens": self._max_tokens,
+            }
+            try:
+                result = self._engine.generate(
+                    messages,
+                    task_type=task_type,
+                    **gen_kwargs,
+                )
+            except TypeError:
+                result = self._engine.generate(messages, **gen_kwargs)
+        except Exception:  # noqa: BLE001
+            logger.debug("Structured fact extraction failed", exc_info=True)
+            return []
+
+        if isinstance(result, dict):
+            content = result.get("content", "") or ""
+        else:
+            content = str(result)
+
+        return self._parse_operations(content, valid_ids=valid_ids)
+
+    def _parse_operations(
+        self,
+        content: str,
+        *,
+        valid_ids: set[str],
+    ) -> List[Dict[str, Any]]:
+        if not content or not content.strip():
+            return []
+
+        cleaned = re.sub(
+            r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.MULTILINE
+        )
+        match = re.search(r"\[.*\]", cleaned, re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group(0))
+                if isinstance(parsed, list):
+                    ops: List[Dict[str, Any]] = []
+                    for item in parsed:
+                        if isinstance(item, dict):
+                            op = str(item.get("op", "ADD")).strip().upper()
+                            text = self._clean_fact(str(item.get("text", "")))
+                            fid = str(item.get("id", "")).strip()
+                            if op == "UPDATE" and fid in valid_ids and text:
+                                ops.append({"op": "UPDATE", "id": fid, "text": text})
+                            elif op == "ADD" and text:
+                                ops.append({"op": "ADD", "text": text})
+                            elif op == "NOOP":
+                                ops.append({"op": "NOOP", "id": fid, "text": text})
+                        elif isinstance(item, str):
+                            text = self._clean_fact(item)
+                            if text:
+                                ops.append({"op": "ADD", "text": text})
+                        if len(ops) >= self._max_facts_per_turn:
+                            break
+                    return ops
+            except (json.JSONDecodeError, ValueError):
+                pass
+
+        # Fallback: treat plain bullet lines as ADD operations
+        return [{"op": "ADD", "text": f} for f in self._parse(content)]
 
     # -- parsing ------------------------------------------------------------
 

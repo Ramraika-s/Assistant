@@ -53,30 +53,157 @@ class ContextPresetRequest(BaseModel):
 
 
 class CompactRequest(BaseModel):
-    messages: List[Dict[str, Any]] = Field(..., description="Conversation messages to compact")
+    messages: List[Dict[str, Any]] = Field(
+        ..., description="Conversation messages to compact"
+    )
     keep_recent: int = Field(default=4, ge=1, le=20)
     model: Optional[str] = None
 
 
-def _collect_cloud_key_status() -> Dict[str, bool]:
-    """Return boolean availability for every supported cloud API key (never secrets)."""
+class CloudKeyUpsertRequest(BaseModel):
+    key_name: str = Field(..., description="Cloud provider environment key name")
+    key_value: str = Field(..., description="API key value")
+
+
+class AssistantSettingsPatch(BaseModel):
+    telegram_default_model: Optional[str] = None
+
+
+_WRITABLE_CLOUD_KEYS = frozenset(
+    {
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ATLASCLOUD_API_KEY",
+        "MINIMAX_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENAI_CODEX_API_KEY",
+        "NIM_API_KEY",
+    }
+)
+
+
+def _parse_env_file(path: Any) -> Dict[str, str]:
+    """Parse KEY=VALUE pairs from a dotenv-style file (supports multi-line quotes)."""
+    from pathlib import Path
+
+    p = Path(path)
+    if not p.is_file():
+        return {}
+    result: Dict[str, str] = {}
+    try:
+        lines = p.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    i = 0
+    while i < len(lines):
+        raw = lines[i].strip()
+        i += 1
+        if not raw or raw.startswith("#") or "=" not in raw:
+            continue
+        k, v = raw.split("=", 1)
+        key = k.strip()
+        val = v.strip()
+        if val and val[0] in ("'", '"'):
+            quote = val[0]
+            if len(val) >= 2 and val.endswith(quote):
+                val = val[1:-1]
+            else:
+                buf = [val[1:]]
+                while i < len(lines):
+                    nxt = lines[i]
+                    i += 1
+                    if nxt.rstrip().endswith(quote):
+                        buf.append(nxt.rstrip()[:-1])
+                        break
+                    buf.append(nxt)
+                val = "\n".join(buf)
+        result[key] = val
+    return result
+
+
+def _repo_dotenv_keys() -> Dict[str, str]:
+    """Return non-empty key values defined directly in the repository ``.env`` file."""
+    from openjarvis.core.env_loader import find_repo_root
+
+    env_path = find_repo_root() / ".env"
+    parsed = _parse_env_file(env_path)
+    return {k: v for k, v in parsed.items() if v.strip()}
+
+
+def _cloud_keys_file() -> Any:
+    from openjarvis.core.paths import get_config_dir
+
+    return get_config_dir() / "cloud-keys.env"
+
+
+def _write_cloud_keys_file(keys: Dict[str, str]) -> None:
+    """Atomically write ``.assistant/cloud-keys.env`` with ``0o600`` permissions."""
+    import tempfile
+    from pathlib import Path
+
+    target: Path = _cloud_keys_file()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"{k}={v}\n" for k, v in sorted(keys.items()) if v.strip()]
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=".cloud-keys.", suffix=".tmp"
+    )
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.writelines(lines)
+        os.replace(tmp_name, target)
+        if os.name == "posix":
+            os.chmod(target, 0o600)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _collect_cloud_key_details() -> Dict[str, Dict[str, Any]]:
+    """Return provenance and lock status for each supported cloud API key."""
     from openjarvis.core.env_loader import load_repo_dotenv
     from openjarvis.engine.nim import list_configured_nim_models
-    from openjarvis.server.cloud_router import _load_keys
 
     load_repo_dotenv()
-    file_keys = _load_keys()
-    status: Dict[str, bool] = {}
+    dotenv_keys = _repo_dotenv_keys()
+    file_keys = _parse_env_file(_cloud_keys_file())
+    details: Dict[str, Dict[str, Any]] = {}
     for name in _CLOUD_KEY_ENV_NAMES:
         if name == "NIM_MODEL_KEYS":
-            status[name] = bool(list_configured_nim_models())
+            has_nim_models = bool(list_configured_nim_models())
+            in_dotenv = bool(dotenv_keys.get("NIM_MODEL_KEYS"))
+            details[name] = {
+                "set": has_nim_models,
+                "source": "env" if (in_dotenv or has_nim_models) else "none",
+                "locked": True,
+            }
+            continue
+        if dotenv_keys.get(name):
+            details[name] = {"set": True, "source": "env", "locked": True}
+        elif file_keys.get(name):
+            details[name] = {"set": True, "source": "file", "locked": False}
+        elif os.environ.get(name, "").strip():
+            details[name] = {"set": True, "source": "env", "locked": True}
         else:
-            val = (os.environ.get(name) or file_keys.get(name) or "").strip()
-            status[name] = bool(val)
-    # Mirror GOOGLE_API_KEY onto GEMINI_API_KEY for UI display
-    if status.get("GOOGLE_API_KEY") and not status.get("GEMINI_API_KEY"):
-        status["GEMINI_API_KEY"] = True
-    return status
+            details[name] = {"set": False, "source": "none", "locked": False}
+    if details.get("GOOGLE_API_KEY", {}).get("set") and not details.get(
+        "GEMINI_API_KEY", {}
+    ).get("set"):
+        details["GEMINI_API_KEY"] = dict(details["GOOGLE_API_KEY"])
+    return details
+
+
+def _collect_cloud_key_status() -> Dict[str, bool]:
+    """Return boolean availability for every supported cloud API key (never secrets)."""
+    details = _collect_cloud_key_details()
+    return {k: bool(v["set"]) for k, v in details.items()}
 
 
 def _collect_configured_cloud_providers() -> Dict[str, Dict[str, Any]]:
@@ -113,12 +240,16 @@ def _collect_configured_cloud_providers() -> Dict[str, Dict[str, Any]]:
             "provider": "cloud",
             "label": "Anthropic",
             "connected": bool(key_status.get("ANTHROPIC_API_KEY")),
-            "models": list(_ANTHROPIC_MODELS) if key_status.get("ANTHROPIC_API_KEY") else [],
+            "models": list(_ANTHROPIC_MODELS)
+            if key_status.get("ANTHROPIC_API_KEY")
+            else [],
         },
         "google": {
             "provider": "cloud",
             "label": "Google Gemini",
-            "connected": bool(key_status.get("GEMINI_API_KEY") or key_status.get("GOOGLE_API_KEY")),
+            "connected": bool(
+                key_status.get("GEMINI_API_KEY") or key_status.get("GOOGLE_API_KEY")
+            ),
             "models": list(_GOOGLE_MODELS)
             if (key_status.get("GEMINI_API_KEY") or key_status.get("GOOGLE_API_KEY"))
             else [],
@@ -127,31 +258,41 @@ def _collect_configured_cloud_providers() -> Dict[str, Dict[str, Any]]:
             "provider": "cloud",
             "label": "OpenRouter",
             "connected": bool(key_status.get("OPENROUTER_API_KEY")),
-            "models": list(_OPENROUTER_POPULAR) if key_status.get("OPENROUTER_API_KEY") else [],
+            "models": list(_OPENROUTER_POPULAR)
+            if key_status.get("OPENROUTER_API_KEY")
+            else [],
         },
         "atlascloud": {
             "provider": "cloud",
             "label": "Atlas Cloud",
             "connected": bool(key_status.get("ATLASCLOUD_API_KEY")),
-            "models": list(_ATLASCLOUD_POPULAR) if key_status.get("ATLASCLOUD_API_KEY") else [],
+            "models": list(_ATLASCLOUD_POPULAR)
+            if key_status.get("ATLASCLOUD_API_KEY")
+            else [],
         },
         "minimax": {
             "provider": "cloud",
             "label": "MiniMax",
             "connected": bool(key_status.get("MINIMAX_API_KEY")),
-            "models": list(_MINIMAX_MODELS) if key_status.get("MINIMAX_API_KEY") else [],
+            "models": list(_MINIMAX_MODELS)
+            if key_status.get("MINIMAX_API_KEY")
+            else [],
         },
         "deepseek": {
             "provider": "cloud",
             "label": "DeepSeek",
             "connected": bool(key_status.get("DEEPSEEK_API_KEY")),
-            "models": list(_DEEPSEEK_MODELS) if key_status.get("DEEPSEEK_API_KEY") else [],
+            "models": list(_DEEPSEEK_MODELS)
+            if key_status.get("DEEPSEEK_API_KEY")
+            else [],
         },
         "codex": {
             "provider": "cloud",
             "label": "OpenAI Codex",
             "connected": bool(key_status.get("OPENAI_CODEX_API_KEY")),
-            "models": list(_CODEX_MODELS) if key_status.get("OPENAI_CODEX_API_KEY") else [],
+            "models": list(_CODEX_MODELS)
+            if key_status.get("OPENAI_CODEX_API_KEY")
+            else [],
         },
     }
     return providers
@@ -159,11 +300,147 @@ def _collect_configured_cloud_providers() -> Dict[str, Dict[str, Any]]:
 
 @router.get("/cloud/status")
 async def get_cloud_status() -> Dict[str, Any]:
-    """Return boolean key status and connected cloud providers (never exposes keys)."""
+    """Return boolean key status, lock provenance, and configured cloud providers."""
+    details = _collect_cloud_key_details()
     return {
-        "keys": _collect_cloud_key_status(),
+        "keys": {k: bool(v["set"]) for k, v in details.items()},
+        "key_details": details,
         "providers": _collect_configured_cloud_providers(),
     }
+
+
+@router.post("/cloud/keys")
+async def upsert_cloud_key(body: CloudKeyUpsertRequest) -> Dict[str, Any]:
+    """Persist a cloud API key to ``.assistant/cloud-keys.env`` (0o600).
+
+    Strictly enforces ``.env`` precedence: keys present in ``.env`` return HTTP 409.
+    """
+    key_name = body.key_name.strip().upper()
+    key_value = body.key_value.strip()
+    if key_name not in _WRITABLE_CLOUD_KEYS:
+        raise HTTPException(
+            status_code=400, detail=f"Unsupported or read-only cloud key: {key_name}"
+        )
+    if not key_value:
+        raise HTTPException(status_code=400, detail="API key value cannot be empty")
+    if _repo_dotenv_keys().get(key_name):
+        raise HTTPException(
+            status_code=409,
+            detail=f"{key_name} is managed in .env — edit .env directly.",
+        )
+
+    file_keys = _parse_env_file(_cloud_keys_file())
+    file_keys[key_name] = key_value
+    _write_cloud_keys_file(file_keys)
+    os.environ[key_name] = key_value
+    return {"status": "saved", "key_name": key_name, "source": "file"}
+
+
+@router.delete("/cloud/keys/{key_name}")
+async def delete_cloud_key(key_name: str) -> Dict[str, Any]:
+    """Delete a cloud API key stored in ``.assistant/cloud-keys.env``."""
+    norm = key_name.strip().upper()
+    if norm not in _WRITABLE_CLOUD_KEYS:
+        raise HTTPException(
+            status_code=400, detail=f"Unsupported or read-only cloud key: {norm}"
+        )
+    if _repo_dotenv_keys().get(norm):
+        raise HTTPException(
+            status_code=409,
+            detail=f"{norm} is managed in .env — edit .env directly.",
+        )
+
+    file_keys = _parse_env_file(_cloud_keys_file())
+    file_keys.pop(norm, None)
+    _write_cloud_keys_file(file_keys)
+    os.environ.pop(norm, None)
+    return {"status": "deleted", "key_name": norm}
+
+
+def _read_assistant_toml_section() -> Dict[str, Any]:
+    import tomlkit
+
+    from openjarvis.core.paths import get_config_path
+
+    cfg_path = get_config_path()
+    if not cfg_path.is_file():
+        return {}
+    try:
+        doc = tomlkit.parse(cfg_path.read_text(encoding="utf-8"))
+        sec = doc.get("assistant")
+        return dict(sec) if isinstance(sec, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_assistant_toml_section(updates: Dict[str, Any]) -> None:
+    import tempfile
+    from pathlib import Path
+
+    import tomlkit
+
+    from openjarvis.core.paths import get_config_path
+
+    cfg_path = get_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    doc = (
+        tomlkit.parse(cfg_path.read_text(encoding="utf-8"))
+        if cfg_path.is_file()
+        else tomlkit.document()
+    )
+    if "assistant" not in doc:
+        doc.add("assistant", tomlkit.table())
+    for k, v in updates.items():
+        if v is not None:
+            doc["assistant"][k] = v
+    tmp: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=cfg_path.parent, delete=False
+        ) as handle:
+            tmp = Path(handle.name)
+            handle.write(tomlkit.dumps(doc))
+        tmp.replace(cfg_path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+@router.get("/settings")
+async def get_assistant_settings() -> Dict[str, Any]:
+    """Return local runtime paths, version, llama port, and Telegram default model."""
+    from pathlib import Path
+
+    import openjarvis
+    from openjarvis.core.env_loader import find_repo_root
+    from openjarvis.core.paths import get_config_dir
+
+    sec = _read_assistant_toml_section()
+    launcher = get_llamacpp_launcher()
+    ws_env = os.environ.get("OPENJARVIS_WORKSPACE_DIR", "").strip()
+    workspace_dir = (
+        Path(ws_env).expanduser().resolve()
+        if ws_env
+        else (find_repo_root() / "workspace").resolve()
+    )
+    return {
+        "version": getattr(openjarvis, "__version__", "0.0.0"),
+        "assistant_dir": str(get_config_dir()),
+        "workspace_dir": str(workspace_dir),
+        "llama_port": launcher.port,
+        "telegram_default_model": str(sec.get("telegram_default_model", "") or ""),
+    }
+
+
+@router.patch("/settings")
+async def patch_assistant_settings(body: AssistantSettingsPatch) -> Dict[str, Any]:
+    """Persist assistant-level UI settings (such as Telegram pinned default model)."""
+    updates: Dict[str, Any] = {}
+    if body.telegram_default_model is not None:
+        updates["telegram_default_model"] = body.telegram_default_model.strip()
+    if updates:
+        _write_assistant_toml_section(updates)
+    return await get_assistant_settings()
 
 
 @router.get("/models")
@@ -188,9 +465,11 @@ async def list_assistant_models() -> Dict[str, Any]:
     return {
         "local": {
             "provider": "llamacpp",
+            "port": st.get("port", 8080),
             "models": st["available_models"],
             "active_model": st["active_model"],
             "running": st["running"],
+            "reloading": st.get("reloading", False),
             "context_preset": st["context_preset"],
             "context_tokens": st["context_tokens"],
             "context_presets": CONTEXT_PRESETS,
@@ -466,7 +745,9 @@ async def select_assistant_model(
             "context_preset": "adequate",
         }
 
-    raise HTTPException(status_code=400, detail=f"Unsupported provider: {body.provider!r}")
+    raise HTTPException(
+        status_code=400, detail=f"Unsupported provider: {body.provider!r}"
+    )
 
 
 @router.post("/context")
@@ -476,7 +757,7 @@ async def set_context_preset(body: ContextPresetRequest) -> Dict[str, Any]:
         return {"provider": body.provider, "preset": "adequate", "context_tokens": None}
     launcher = get_llamacpp_launcher()
     try:
-        res = launcher.set_context_preset(body.preset)
+        res = await launcher.async_set_context_preset(body.preset)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"provider": "llamacpp", **res}
@@ -545,7 +826,9 @@ def compact_messages(
 
 
 @router.post("/compact")
-async def compact_conversation(body: CompactRequest, request: Request) -> Dict[str, Any]:
+async def compact_conversation(
+    body: CompactRequest, request: Request
+) -> Dict[str, Any]:
     """Compact conversation history on demand (/compact)."""
     engine = getattr(request.app.state, "engine", None)
     model_name = body.model or getattr(request.app.state, "model", "")

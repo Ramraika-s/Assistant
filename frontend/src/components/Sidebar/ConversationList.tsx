@@ -1,6 +1,9 @@
-import { Trash2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Trash2, Send } from 'lucide-react';
 import { useNavigate } from 'react-router';
 import { useAppStore } from '../../lib/store';
+import { searchServerConversations } from '../../lib/api';
+import type { Conversation } from '../../types';
 
 interface Props {
   searchQuery: string;
@@ -27,17 +30,57 @@ export function ConversationList({ searchQuery }: Props) {
   );
   const selectConversation = useAppStore((s) => s.selectConversation);
   const deleteConversation = useAppStore((s) => s.deleteConversation);
+  const [serverHits, setServerHits] = useState<Array<Conversation & { snippet?: string }> | null>(null);
 
-  const filtered = searchQuery
-    ? conversations.filter((c) =>
-        c.title.toLowerCase().includes(searchQuery.toLowerCase()),
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (!q) {
+      setServerHits(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      searchServerConversations(q, 25)
+        .then((rows) => {
+          if (cancelled) return;
+          setServerHits(
+            rows.map((r) => ({
+              id: r.id,
+              title: r.title,
+              createdAt: r.created_at * 1000,
+              updatedAt: r.updated_at * 1000,
+              model: r.model_id || '',
+              messages: [],
+              memoryEnabled: r.memory_enabled,
+              source: r.source,
+              externalChatId: r.external_chat_id,
+              telegramActive: r.telegram_active,
+              snippet: r.snippet,
+            })),
+          );
+        })
+        .catch(() => {
+          if (!cancelled) setServerHits(null);
+        });
+    }, 200);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [searchQuery]);
+
+  const trimmed = searchQuery.trim();
+  const filtered: Array<Conversation & { snippet?: string }> = trimmed
+    ? serverHits ??
+      conversations.filter((c) =>
+        c.title.toLowerCase().includes(trimmed.toLowerCase()),
       )
     : conversations;
 
   if (filtered.length === 0) {
     return (
       <div className="px-3 py-8 text-center text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-        {searchQuery ? 'No matching chats' : 'No conversations yet'}
+        {trimmed ? 'No matching chats' : 'No conversations yet'}
       </div>
     );
   }
@@ -47,6 +90,8 @@ export function ConversationList({ searchQuery }: Props) {
       {filtered.map((conv) => {
         const isActive = conv.id === activeId;
         const isStreaming = conv.id === streamingConversationId;
+        const isTelegram = conv.source === 'telegram';
+        const isArchived = isTelegram && conv.telegramActive === false;
         return (
           <div
             key={conv.id}
@@ -68,15 +113,35 @@ export function ConversationList({ searchQuery }: Props) {
               }}
               className="flex-1 text-left px-3 py-2 min-w-0 cursor-pointer"
             >
-              <div
-                className="text-sm truncate"
-                style={{
-                  color: isActive ? 'var(--color-text)' : 'var(--color-text-secondary)',
-                  fontWeight: isActive ? 500 : 400,
-                }}
-              >
-                {conv.title}
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span
+                  className="text-sm truncate flex-1"
+                  style={{
+                    color: isActive ? 'var(--color-text)' : 'var(--color-text-secondary)',
+                    fontWeight: isActive ? 500 : 400,
+                  }}
+                >
+                  {conv.title}
+                </span>
+                {isTelegram && (
+                  <span
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] font-medium shrink-0"
+                    style={{
+                      background: isArchived ? 'var(--color-bg-tertiary)' : 'rgba(56, 189, 248, 0.14)',
+                      color: isArchived ? 'var(--color-text-tertiary)' : '#38bdf8',
+                    }}
+                    title={isArchived ? 'Archived Telegram thread' : 'Live Telegram thread'}
+                  >
+                    <Send size={8} />
+                    {isArchived ? 'Archived' : 'Telegram'}
+                  </span>
+                )}
               </div>
+              {conv.snippet && (
+                <div className="text-[11px] truncate mt-0.5" style={{ color: 'var(--color-text-secondary)' }}>
+                  {conv.snippet}
+                </div>
+              )}
               <div className="text-[11px] mt-0.5" style={{ color: 'var(--color-text-tertiary)' }}>
                 {formatRelativeTime(conv.updatedAt)}
               </div>

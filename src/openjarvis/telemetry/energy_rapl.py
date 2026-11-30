@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import platform
 import time
 from contextlib import contextmanager
@@ -64,14 +65,14 @@ def _discover_domains(base: Path = _RAPL_BASE) -> List[RaplDomain]:
     for entry in sorted(base.iterdir()):
         if entry.is_dir() and entry.name.startswith("intel-rapl:"):
             energy_file = entry / "energy_uj"
-            if energy_file.exists():
+            if energy_file.exists() and os.access(energy_file, os.R_OK):
                 domains.append(RaplDomain(entry))
 
             # Check for sub-domains (e.g., intel-rapl:0:0 for dram)
             for sub in sorted(entry.iterdir()):
                 if sub.is_dir() and sub.name.startswith("intel-rapl:"):
                     sub_energy = sub / "energy_uj"
-                    if sub_energy.exists():
+                    if sub_energy.exists() and os.access(sub_energy, os.R_OK):
                         domains.append(RaplDomain(sub))
 
     return domains

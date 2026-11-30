@@ -106,11 +106,58 @@ class ObsidianConnector(BaseConnector):
     display_name = "Obsidian / Markdown"
     auth_type = "filesystem"
 
-    def __init__(self, vault_path: str = "") -> None:
-        self._vault_path = vault_path
-        self._connected: bool = bool(vault_path) and Path(vault_path).is_dir()
+    def __init__(
+        self,
+        vault_path: str = "",
+        *,
+        config_path: Optional[str | Path] = None,
+    ) -> None:
+        self._config_path_override = Path(config_path) if config_path else None
+        if vault_path and str(vault_path).strip():
+            self._vault_path = str(Path(vault_path).expanduser().resolve())
+        else:
+            self._vault_path = self._load_persisted_path()
+        self._connected: bool = (
+            bool(self._vault_path) and Path(self._vault_path).is_dir()
+        )
         self._items_synced: int = 0
         self._items_total: int = 0
+
+    def _config_file(self) -> Path:
+        if self._config_path_override is not None:
+            return self._config_path_override
+        from openjarvis.core.paths import get_config_dir
+
+        return get_config_dir() / "connectors" / "obsidian.json"
+
+    def _load_persisted_path(self) -> str:
+        import json
+
+        cfg = self._config_file()
+        if not cfg.is_file():
+            return ""
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            raw = str(data.get("vault_path", "")).strip()
+            if raw:
+                return str(Path(raw).expanduser().resolve())
+        except Exception:
+            pass
+        return ""
+
+    def connect_path(self, path: str) -> None:
+        """Validate *path* as an existing vault directory and persist to disk (0o600)."""
+        raw = (path or "").strip()
+        if not raw:
+            raise ValueError("An Obsidian vault directory path is required")
+        resolved = Path(raw).expanduser().resolve()
+        if not resolved.is_dir():
+            raise ValueError(f"Directory does not exist: {resolved}")
+        from openjarvis.security.file_utils import secure_write_json
+
+        secure_write_json(self._config_file(), {"vault_path": str(resolved)})
+        self._vault_path = str(resolved)
+        self._connected = True
 
     # ------------------------------------------------------------------
     # BaseConnector interface
@@ -121,9 +168,15 @@ class ObsidianConnector(BaseConnector):
         return bool(self._vault_path) and Path(self._vault_path).is_dir()
 
     def disconnect(self) -> None:
-        """Clear vault_path and mark as disconnected."""
+        """Clear vault_path, remove persisted config, and mark disconnected."""
         self._vault_path = ""
         self._connected = False
+        cfg = self._config_file()
+        if cfg.exists():
+            try:
+                cfg.unlink()
+            except OSError:
+                pass
 
     def sync(
         self,

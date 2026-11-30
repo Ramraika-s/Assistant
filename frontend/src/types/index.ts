@@ -115,6 +115,25 @@ export interface LiveEnergyMetrics {
   duration_s: number;
 }
 
+export interface ContextChunkProvenance {
+  source: string;
+  snippet: string;
+  score: number;
+  doc_id?: string;
+}
+
+export interface ContextFactProvenance {
+  id: string;
+  text: string;
+}
+
+export interface ContextProvenance {
+  chunk_count: number;
+  fact_count: number;
+  chunks: ContextChunkProvenance[];
+  facts: ContextFactProvenance[];
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -128,6 +147,7 @@ export interface ChatMessage {
   usage?: TokenUsage;
   telemetry?: MessageTelemetry;
   audio?: { url: string };
+  context?: ContextProvenance;
 }
 
 export interface Conversation {
@@ -137,6 +157,13 @@ export interface Conversation {
   updatedAt: number;
   model: string;
   messages: ChatMessage[];
+  memoryEnabled?: boolean;
+  source?: 'web' | 'telegram';
+  externalChatId?: string | null;
+  telegramActive?: boolean;
+  lastExtractedMsgId?: string | null;
+  lastPromptedMsgId?: string | null;
+  lastPromptedAt?: number;
 }
 
 export interface ConversationStore {

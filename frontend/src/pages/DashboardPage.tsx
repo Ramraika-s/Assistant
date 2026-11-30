@@ -1,5 +1,4 @@
 import { EnergyDashboard } from '../components/Dashboard/EnergyDashboard';
-import { CostComparison } from '../components/Dashboard/CostComparison';
 import { TraceDebugger } from '../components/Dashboard/TraceDebugger';
 
 export function DashboardPage() {
@@ -19,13 +18,12 @@ export function DashboardPage() {
             </div>
           </div>
           <p className="text-sm mt-2 max-w-2xl" style={{ color: 'var(--color-text-secondary)' }}>
-            Live telemetry for the on-device inference engine — power draw, token throughput, and cost savings versus cloud APIs.
+            Live hardware energy telemetry, thermal sensors, and inference traces for your local runtime.
           </p>
         </header>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
+        <div className="mb-4">
           <EnergyDashboard />
-          <CostComparison />
         </div>
 
         <TraceDebugger />

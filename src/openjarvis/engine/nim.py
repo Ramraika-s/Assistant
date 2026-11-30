@@ -32,6 +32,7 @@ def _host_is_local(host: str) -> bool:
 def load_nim_model_keys() -> Dict[str, str]:
     """Parse ``NIM_MODEL_KEYS`` JSON map from environment (model_id -> nvapi-...)."""
     import json as _json
+
     from openjarvis.core.env_loader import load_repo_dotenv
 
     load_repo_dotenv()
@@ -267,6 +268,7 @@ class NIMEngine(InferenceEngine):
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": True,
+            "stream_options": {"include_usage": True},
             **kwargs,
         }
         if "tools" in payload and "tool_choice" not in payload:
@@ -290,16 +292,16 @@ class NIMEngine(InferenceEngine):
                             chunk = json.loads(data_str)
                         except json.JSONDecodeError:
                             continue
-                        choices = chunk.get("choices", [])
-                        if not choices:
+                        choices = chunk.get("choices") or []
+                        usage = chunk.get("usage")
+                        if not choices and not usage:
                             continue
-                        choice = choices[0]
-                        delta = choice.get("delta", {})
+                        choice = choices[0] if choices else {}
+                        delta = choice.get("delta") or {}
                         finish = choice.get("finish_reason")
                         content = delta.get("content")
                         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                         tool_calls = delta.get("tool_calls")
-                        usage = chunk.get("usage")
 
                         if content or reasoning or tool_calls or finish or usage:
                             yield StreamChunk(

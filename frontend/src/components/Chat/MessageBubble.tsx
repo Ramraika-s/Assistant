@@ -5,14 +5,14 @@ import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import 'katex/dist/katex.min.css';
-import { Copy, Check, ChevronDown, ChevronRight, Sparkles } from 'lucide-react';
+import { Copy, Check, ChevronDown, ChevronRight, Sparkles, Database } from 'lucide-react';
 import { AudioPlayer } from './AudioPlayer';
 import { ToolCallCard } from './ToolCallCard';
 import { ResearchTimeline } from './ResearchTimeline';
 import { rehypeCitations } from '../../lib/rehype-citations';
 import { XRayFooter } from './XRayFooter';
 import { SpeakMessageButton } from './SpeakMessageButton';
-import type { ChatMessage } from '../../types';
+import type { ChatMessage, ContextProvenance } from '../../types';
 import { stripThinkTags } from '../../lib/message-text';
 
 interface Props {
@@ -145,6 +145,101 @@ function ReasoningBlock({ reasoning, isThinkingLive }: { reasoning: string; isTh
   );
 }
 
+function ContextProvenanceBadge({ context }: { context: ContextProvenance }) {
+  const [open, setOpen] = useState(false);
+  const chunks = context.chunks ?? [];
+  const facts = context.facts ?? [];
+  if (chunks.length === 0 && facts.length === 0) return null;
+
+  return (
+    <div className="mt-2">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer transition-colors"
+        style={{
+          background: 'var(--color-bg-secondary)',
+          border: '1px solid var(--color-border)',
+          color: 'var(--color-text-secondary)',
+        }}
+      >
+        <Database size={11} style={{ color: 'var(--color-accent-purple)' }} />
+        <span>
+          Context: {chunks.length} {chunks.length === 1 ? 'chunk' : 'chunks'} &middot; {facts.length}{' '}
+          {facts.length === 1 ? 'fact' : 'facts'}
+        </span>
+        {open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+      </button>
+
+      {open && (
+        <div
+          className="mt-2 rounded-lg p-3 space-y-2.5 text-xs"
+          style={{
+            background: 'var(--color-bg-secondary)',
+            border: '1px solid var(--color-border)',
+          }}
+        >
+          {facts.length > 0 && (
+            <div>
+              <div
+                className="text-[10px] font-semibold uppercase tracking-wider mb-1"
+                style={{ color: 'var(--color-text-tertiary)' }}
+              >
+                Remembered Facts ({facts.length})
+              </div>
+              <ul className="space-y-1 pl-3 list-disc" style={{ color: 'var(--color-text-secondary)' }}>
+                {facts.map((f) => (
+                  <li key={f.id || f.text}>{f.text}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {chunks.length > 0 && (
+            <div>
+              <div
+                className="text-[10px] font-semibold uppercase tracking-wider mb-1"
+                style={{ color: 'var(--color-text-tertiary)' }}
+              >
+                Retrieved Chunks ({chunks.length})
+              </div>
+              <div className="space-y-1.5">
+                {chunks.map((c, i) => (
+                  <div
+                    key={c.doc_id || `${c.source}-${i}`}
+                    className="rounded-md p-2"
+                    style={{
+                      background: 'var(--color-surface)',
+                      border: '1px solid var(--color-border-subtle)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-0.5">
+                      <span className="font-medium text-[11px]" style={{ color: 'var(--color-text)' }}>
+                        {c.source}
+                      </span>
+                      <span
+                        className="font-mono text-[10px] tabular-nums px-1.5 py-0.5 rounded"
+                        style={{
+                          background: 'var(--color-bg-tertiary)',
+                          color: 'var(--color-text-secondary)',
+                        }}
+                      >
+                        score {c.score.toFixed(2)}
+                      </span>
+                    </div>
+                    <p className="text-[11px] leading-snug" style={{ color: 'var(--color-text-secondary)' }}>
+                      {c.snippet}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function MessageBubble({ message, isLive = false }: Props) {
   const isUser = message.role === 'user';
 
@@ -232,6 +327,9 @@ export function MessageBubble({ message, isLive = false }: Props) {
           </ReactMarkdown>
         </div>
       )}
+
+      {/* Collapsible retrieval provenance badge */}
+      {!isUser && message.context && <ContextProvenanceBadge context={message.context} />}
 
       {/* Footer: copy + read aloud + x-ray */}
       <div className="flex items-center gap-2 mt-1.5">

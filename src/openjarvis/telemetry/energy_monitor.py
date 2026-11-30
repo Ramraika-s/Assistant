@@ -196,6 +196,14 @@ def create_energy_monitor(
     except Exception as exc:
         logger.debug("Failed to load RAPL energy monitor: %s", exc)
 
+    try:
+        from openjarvis.telemetry.energy_hwmon import LinuxHwmonEnergyMonitor
+
+        vendor_map["hwmon"] = LinuxHwmonEnergyMonitor
+        default_order.append(LinuxHwmonEnergyMonitor)
+    except Exception as exc:
+        logger.debug("Failed to load Linux hwmon energy monitor: %s", exc)
+
     if prefer_vendor and prefer_vendor.lower() in vendor_map:
         preferred_cls = vendor_map[prefer_vendor.lower()]
         candidates = [preferred_cls] + [

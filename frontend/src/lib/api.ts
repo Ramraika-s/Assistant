@@ -1,5 +1,4 @@
 import type { ModelInfo, SavingsData, ServerInfo } from '../types';
-import { SUPABASE_ANON_KEY, SUPABASE_URL } from './supabase';
 import { serializeToolCallArguments } from './tool-call';
 import { timeZoneHeaders } from './timezone';
 
@@ -366,24 +365,14 @@ export async function checkHealth(): Promise<boolean> {
   return probe('/v1/connectors');
 }
 
-export async function fetchEnergy(): Promise<unknown> {
-  if (isTauri()) {
-    try {
-      return await tauriInvoke('fetch_energy', { apiUrl: getBase() });
-    } catch { }
-  }
-  const res = await apiFetch(`/v1/telemetry/energy`);
+export async function fetchEnergy(scope: 'session' | 'all' = 'session'): Promise<unknown> {
+  const res = await apiFetch(`/v1/telemetry/energy?scope=${scope}`);
   if (!res.ok) throw new Error(`Failed: ${res.status}`);
   return res.json();
 }
 
-export async function fetchTelemetry(): Promise<unknown> {
-  if (isTauri()) {
-    try {
-      return await tauriInvoke('fetch_telemetry', { apiUrl: getBase() });
-    } catch { }
-  }
-  const res = await apiFetch(`/v1/telemetry/stats`);
+export async function fetchTelemetry(scope: 'session' | 'all' = 'session'): Promise<unknown> {
+  const res = await apiFetch(`/v1/telemetry/stats?scope=${scope}`);
   if (!res.ok) throw new Error(`Failed: ${res.status}`);
   return res.json();
 }
@@ -693,74 +682,6 @@ export async function unbindAgentChannel(
     method: 'DELETE',
   });
   if (!res.ok) throw new Error(`Failed: ${res.status}`);
-}
-
-// -- SendBlue auto-setup helpers ------------------------------------------
-
-export async function sendblueVerify(
-  apiKeyId: string,
-  apiSecretKey: string,
-): Promise<{ valid: boolean; numbers: string[]; raw: unknown }> {
-  const res = await apiFetch(`/v1/channels/sendblue/verify`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ api_key_id: apiKeyId, api_secret_key: apiSecretKey }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || `Verification failed: ${res.status}`);
-  }
-  return res.json();
-}
-
-export async function sendblueRegisterWebhook(
-  apiKeyId: string,
-  apiSecretKey: string,
-  webhookUrl: string,
-): Promise<{ registered: boolean; status: number }> {
-  const res = await apiFetch(`/v1/channels/sendblue/register-webhook`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      api_key_id: apiKeyId,
-      api_secret_key: apiSecretKey,
-      webhook_url: webhookUrl,
-    }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || `Webhook registration failed: ${res.status}`);
-  }
-  return res.json();
-}
-
-export async function sendblueTest(
-  apiKeyId: string,
-  apiSecretKey: string,
-  fromNumber: string,
-  toNumber: string,
-): Promise<{ sent: boolean; status: number }> {
-  const res = await apiFetch(`/v1/channels/sendblue/test`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      api_key_id: apiKeyId,
-      api_secret_key: apiSecretKey,
-      from_number: fromNumber,
-      to_number: toNumber,
-    }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || `Test message failed: ${res.status}`);
-  }
-  return res.json();
-}
-
-export async function sendblueHealth(): Promise<{ channel_connected: boolean; bridge_wired: boolean; ready: boolean }> {
-  const res = await apiFetch(`/v1/channels/sendblue/health`);
-  if (!res.ok) return { channel_connected: false, bridge_wired: false, ready: false };
-  return res.json();
 }
 
 export async function fetchTemplates(): Promise<AgentTemplate[]> {
@@ -1076,44 +997,6 @@ export async function fetchAgentTrace(agentId: string, traceId: string): Promise
 }
 
 // ---------------------------------------------------------------------------
-// Leaderboard savings submission (Supabase)
-// ---------------------------------------------------------------------------
-
-export interface SavingsSubmission {
-  anon_id: string;
-  display_name: string;
-  email: string;
-  total_calls: number;
-  total_tokens: number;
-  dollar_savings: number;
-  energy_wh_saved: number;
-  flops_saved: number;
-  token_counting_version?: number;
-}
-
-export async function submitSavings(data: SavingsSubmission): Promise<boolean> {
-  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return false;
-  try {
-    const res = await fetch(
-      `${SUPABASE_URL}/rest/v1/savings_entries?on_conflict=anon_id`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          apikey: SUPABASE_ANON_KEY,
-          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-          Prefer: 'resolution=merge-duplicates',
-        },
-        body: JSON.stringify(data),
-      },
-    );
-    return res.ok || res.status === 201 || res.status === 200;
-  } catch {
-    return false;
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Memory
 // ---------------------------------------------------------------------------
 
@@ -1125,20 +1008,48 @@ export interface MemorySearchResult {
 
 export interface MemoryStats {
   entries: number;
+  memory_entries?: number;
+  knowledge_entries?: number;
+  embedded_entries?: number;
+  facts?: number;
   backend: string;
+  available?: boolean;
   [key: string]: unknown;
 }
 
+export interface MemoryFact {
+  id: string;
+  text: string;
+  source: string;
+  created_at: number;
+  trust?: string;
+}
+
+export interface MemoryDocument {
+  id: string;
+  content: string;
+  source: string;
+  metadata?: Record<string, unknown>;
+  created_at: number;
+  has_embedding?: boolean;
+  embedding_model?: string;
+}
+
 export interface MemoryConfig {
-  backend: string;
-  // Set by the server when the native `openjarvis_rust` extension is missing,
-  // so the UI can show the real cause instead of a healthy-looking config.
+  backend_type?: string;
+  backend?: string;
   available?: boolean;
   detail?: string | null;
   context_from_memory: boolean;
+  rerank_min_score: number;
+  stage1_top_k: number;
+  final_top_k: number;
   context_top_k: number;
   context_min_score: number;
   context_max_tokens: number;
+  mrl_dim: number;
+  extract_turn_threshold: number;
+  extract_minutes_threshold: number;
 }
 
 /**
@@ -1190,6 +1101,192 @@ export async function storeMemory(content: string, metadata?: Record<string, unk
   if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to store memory'));
 }
 
+export async function fetchMemoryFacts(): Promise<MemoryFact[]> {
+  const res = await apiFetch(`/v1/memory/facts`);
+  if (!res.ok) throw new Error('Failed to load remembered facts');
+  const data = await res.json();
+  return data.facts ?? [];
+}
+
+export async function addMemoryFact(text: string, source = 'manual'): Promise<MemoryFact | null> {
+  const res = await apiFetch(`/v1/memory/facts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, source }),
+  });
+  if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to add fact'));
+  const data = await res.json();
+  return data.fact ?? null;
+}
+
+export async function deleteMemoryFact(factId: string): Promise<void> {
+  const res = await apiFetch(`/v1/memory/facts/${encodeURIComponent(factId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to delete fact'));
+}
+
+export async function fetchMemoryDocuments(limit = 50): Promise<MemoryDocument[]> {
+  const res = await apiFetch(`/v1/memory/documents?limit=${limit}`);
+  if (!res.ok) throw new Error('Failed to load stored documents');
+  const data = await res.json();
+  return data.documents ?? [];
+}
+
+export async function deleteMemoryDocument(docId: string): Promise<void> {
+  const res = await apiFetch(`/v1/memory/documents/${encodeURIComponent(docId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to delete document'));
+}
+
+// ---------------------------------------------------------------------------
+// Server-side Conversations & SSE Event Hub
+// ---------------------------------------------------------------------------
+
+export interface ServerConversationMessage {
+  id: string;
+  conversation_id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  model_id?: string;
+  context?: import('../types').ContextProvenance | null;
+  tok_per_sec?: number | null;
+  latency_ms?: number | null;
+  created_at: number;
+}
+
+export interface ServerConversation {
+  id: string;
+  title: string;
+  source: 'web' | 'telegram';
+  external_chat_id?: string | null;
+  telegram_active: boolean;
+  model_id: string;
+  memory_enabled: boolean;
+  last_extracted_msg_id?: string | null;
+  last_prompted_msg_id?: string | null;
+  last_prompted_at: number;
+  created_at: number;
+  updated_at: number;
+  unprompted_turns?: number;
+  snippet?: string;
+  messages?: ServerConversationMessage[];
+}
+
+export function getConversationEventsUrl(): string {
+  const base = getBase();
+  return `${base}/v1/conversations/events`;
+}
+
+export async function listServerConversations(limit = 100): Promise<ServerConversation[]> {
+  const res = await apiFetch(`/v1/conversations?limit=${limit}`);
+  if (!res.ok) throw new Error(`Failed to list conversations (${res.status})`);
+  const data = await res.json();
+  return data.conversations ?? [];
+}
+
+export async function createServerConversation(body: {
+  id?: string;
+  title?: string;
+  model_id?: string;
+  memory_enabled?: boolean;
+}): Promise<ServerConversation> {
+  const res = await apiFetch(`/v1/conversations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`Failed to create conversation (${res.status})`);
+  return res.json();
+}
+
+export async function getServerConversation(id: string): Promise<ServerConversation> {
+  const res = await apiFetch(`/v1/conversations/${encodeURIComponent(id)}`);
+  if (!res.ok) throw new Error(`Failed to load conversation (${res.status})`);
+  return res.json();
+}
+
+export async function patchServerConversation(
+  id: string,
+  patch: {
+    title?: string;
+    model_id?: string;
+    memory_enabled?: boolean;
+    telegram_active?: boolean;
+  },
+): Promise<ServerConversation> {
+  const res = await apiFetch(`/v1/conversations/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(`Failed to update conversation (${res.status})`);
+  return res.json();
+}
+
+export async function deleteServerConversation(id: string): Promise<void> {
+  const res = await apiFetch(`/v1/conversations/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok && res.status !== 404) {
+    throw new Error(`Failed to delete conversation (${res.status})`);
+  }
+}
+
+export async function appendServerMessage(
+  convId: string,
+  body: {
+    id?: string;
+    role: 'user' | 'assistant';
+    content: string;
+    model_id?: string;
+    context?: import('../types').ContextProvenance;
+    tok_per_sec?: number;
+    latency_ms?: number;
+    mirror_to_telegram?: boolean;
+  },
+): Promise<ServerConversationMessage> {
+  const res = await apiFetch(`/v1/conversations/${encodeURIComponent(convId)}/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`Failed to save message (${res.status})`);
+  return res.json();
+}
+
+export async function searchServerConversations(q: string, limit = 20): Promise<ServerConversation[]> {
+  const res = await apiFetch(`/v1/conversations/search?q=${encodeURIComponent(q)}&limit=${limit}`);
+  if (!res.ok) return [];
+  const data = await res.json();
+  return data.results ?? [];
+}
+
+export async function snoozeConversationExtraction(convId: string): Promise<ServerConversation> {
+  const res = await apiFetch(`/v1/conversations/${encodeURIComponent(convId)}/snooze-extraction`, {
+    method: 'POST',
+  });
+  if (!res.ok) throw new Error(`Failed to snooze extraction (${res.status})`);
+  return res.json();
+}
+
+export async function extractConversationFacts(
+  convId: string,
+  model?: string,
+): Promise<{ added: number; updated: number; noop: number; extracted_turns: number }> {
+  const res = await apiFetch(`/v1/conversations/${encodeURIComponent(convId)}/extract-facts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model }),
+  });
+  if (!res.ok) {
+    const detail = await memoryErrorDetail(res, 'Fact extraction failed');
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
 export async function indexMemoryPath(path: string): Promise<{ chunks_indexed: number; note?: string }> {
   const res = await apiFetch(`/v1/memory/index`, {
     method: 'POST',
@@ -1203,6 +1300,89 @@ export async function indexMemoryPath(path: string): Promise<{ chunks_indexed: n
 export async function getMemoryConfig(): Promise<MemoryConfig> {
   const res = await apiFetch(`/v1/memory/config`);
   if (!res.ok) throw new Error('Failed to fetch memory config');
+  return res.json();
+}
+
+export async function updateMemoryConfig(patch: Partial<MemoryConfig>): Promise<MemoryConfig> {
+  const res = await apiFetch(`/v1/memory/config`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to update memory config'));
+  return res.json();
+}
+
+export interface CloudKeyDetail {
+  set: boolean;
+  source: 'env' | 'file' | 'none';
+  locked: boolean;
+}
+
+export interface CloudProviderSummary {
+  provider: string;
+  label: string;
+  connected: boolean;
+  models: string[];
+}
+
+export interface CloudStatusResponse {
+  keys: Record<string, boolean>;
+  key_details: Record<string, CloudKeyDetail>;
+  providers: Record<string, CloudProviderSummary>;
+}
+
+export async function fetchCloudStatus(): Promise<CloudStatusResponse> {
+  const res = await apiFetch(`/v1/assistant/cloud/status`);
+  if (!res.ok) throw new Error(`Failed to fetch cloud status: ${res.status}`);
+  return res.json();
+}
+
+export async function saveServerCloudKey(keyName: string, keyValue: string): Promise<void> {
+  const res = await apiFetch(`/v1/assistant/cloud/keys`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key_name: keyName, key_value: keyValue }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+    throw new Error(body.detail || `Failed to save key: ${res.status}`);
+  }
+}
+
+export async function deleteServerCloudKey(keyName: string): Promise<void> {
+  const res = await apiFetch(`/v1/assistant/cloud/keys/${encodeURIComponent(keyName)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+    throw new Error(body.detail || `Failed to delete key: ${res.status}`);
+  }
+}
+
+export interface AssistantSettingsInfo {
+  version: string;
+  assistant_dir: string;
+  workspace_dir: string;
+  llama_port: number;
+  telegram_default_model: string;
+}
+
+export async function fetchAssistantSettings(): Promise<AssistantSettingsInfo> {
+  const res = await apiFetch(`/v1/assistant/settings`);
+  if (!res.ok) throw new Error(`Failed to fetch assistant settings: ${res.status}`);
+  return res.json();
+}
+
+export async function patchAssistantSettings(
+  patch: Partial<Pick<AssistantSettingsInfo, 'telegram_default_model'>>,
+): Promise<AssistantSettingsInfo> {
+  const res = await apiFetch(`/v1/assistant/settings`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(`Failed to update assistant settings: ${res.status}`);
   return res.json();
 }
 

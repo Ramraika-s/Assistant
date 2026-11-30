@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS telemetry (
     -- sums (so the bimodal-Wh/token leaderboard population disappears).
     token_counting_version INTEGER,
     mining_session_id    TEXT,
+    task_type            TEXT    NOT NULL DEFAULT 'chat',
     metadata        TEXT    NOT NULL DEFAULT '{}'
 );
 """
@@ -106,13 +107,14 @@ INSERT INTO telemetry (
     is_streaming,
     token_counting_version,
     mining_session_id,
+    task_type,
     metadata
 ) VALUES (
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-    ?, ?, ?, ?
+    ?, ?, ?, ?, ?
 )
 """
 
@@ -158,6 +160,7 @@ _MIGRATE_COLUMNS = [
     # aggregator filter treats them as legacy.
     ("token_counting_version", "INTEGER"),
     ("mining_session_id", "TEXT"),
+    ("task_type", "TEXT NOT NULL DEFAULT 'chat'"),
 ]
 
 
@@ -291,6 +294,7 @@ class TelemetryStore:
             1 if rec.is_streaming else 0,
             rec.token_counting_version,
             rec.mining_session_id,
+            getattr(rec, "task_type", "chat") or "chat",
             json.dumps(rec.metadata),
         )
         with self._lock:

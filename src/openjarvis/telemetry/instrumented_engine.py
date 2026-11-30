@@ -50,6 +50,25 @@ def _compute_itl_stats(itl_values_ms: list[float]) -> dict:
     }
 
 
+_CLOUD_ENGINE_IDS = frozenset(
+    {
+        "nim",
+        "cloud",
+        "openai",
+        "anthropic",
+        "atlas",
+        "openrouter",
+        "gemini",
+        "together",
+        "groq",
+        "fireworks",
+        "deepseek",
+        "xai",
+        "litellm",
+    }
+)
+
+
 class InstrumentedEngine(InferenceEngine):
     """Transparent wrapper that records telemetry around engine calls.
 
@@ -77,6 +96,35 @@ class InstrumentedEngine(InferenceEngine):
         self._energy_monitor = energy_monitor
         self._publishes_events = True
 
+    def _resolve_leaf_engine_id(self, model: str) -> str:
+        """Resolve the leaf engine ID through MultiEngine wrappers (e.g. llamacpp vs nim)."""
+        inner = self._inner
+        base_id = getattr(inner, "engine_id", "unknown")
+        if base_id == "multi":
+            try:
+                resolve_fn = getattr(inner, "_resolve", None)
+                if callable(resolve_fn) and model:
+                    leaf = resolve_fn(model)
+                    leaf_id = getattr(leaf, "engine_id", None) if leaf is not None else None
+                    if isinstance(leaf_id, str) and leaf_id:
+                        return leaf_id
+                model_map = getattr(inner, "_model_map", None)
+                if isinstance(model_map, dict) and model in model_map:
+                    return str(model_map[model])
+            except Exception:  # noqa: BLE001
+                pass
+        return str(base_id)
+
+    def _should_measure_local_energy(self, engine_id: str, model: str) -> bool:
+        """Never attribute local laptop watts to cloud/remote inference calls."""
+        eid = (engine_id or "").strip().lower()
+        if eid in _CLOUD_ENGINE_IDS:
+            return False
+        m = (model or "").strip().lower()
+        if m.startswith(("nim:", "cloud:", "openai:", "anthropic:", "openrouter:", "gemini:")):
+            return False
+        return True
+
     def generate(
         self,
         messages: Sequence[Message],
@@ -87,6 +135,10 @@ class InstrumentedEngine(InferenceEngine):
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Generate with telemetry recording."""
+        task_type = str(kwargs.pop("task_type", "chat") or "chat")
+        leaf_engine_id = self._resolve_leaf_engine_id(model)
+        measure_local = self._should_measure_local_energy(leaf_engine_id, model)
+
         self._bus.publish(
             EventType.INFERENCE_START,
             {
@@ -101,8 +153,8 @@ class InstrumentedEngine(InferenceEngine):
         # Use a duration clock independently of wall-clock record timestamps.
         t0 = time.perf_counter()
 
-        # Prefer EnergyMonitor over legacy GpuMonitor
-        if self._energy_monitor is not None:
+        # Prefer EnergyMonitor over legacy GpuMonitor (skip for cloud calls)
+        if measure_local and self._energy_monitor is not None:
             with self._energy_monitor.sample() as energy_sample:
                 result = self._inner.generate(
                     messages,
@@ -111,7 +163,7 @@ class InstrumentedEngine(InferenceEngine):
                     max_tokens=max_tokens,
                     **kwargs,
                 )
-        elif self._gpu_monitor is not None:
+        elif measure_local and self._gpu_monitor is not None:
             with self._gpu_monitor.sample() as gpu_sample:
                 result = self._inner.generate(
                     messages,
@@ -214,7 +266,7 @@ class InstrumentedEngine(InferenceEngine):
             else 0.0
         )
 
-        engine_id = getattr(self._inner, "engine_id", "unknown")
+        engine_id = leaf_engine_id
 
         prompt_tok = usage.get("prompt_tokens", 0)
         record = TelemetryRecord(
@@ -255,6 +307,7 @@ class InstrumentedEngine(InferenceEngine):
             # left NULL by pre-fix builds) cleanly. Source of truth for
             # the integer is `server/savings.py`.
             token_counting_version=TOKEN_COUNTING_VERSION,
+            task_type=task_type,
         )
 
         event_data = {
@@ -328,6 +381,7 @@ class InstrumentedEngine(InferenceEngine):
         energy_sample: Optional[Any],
         gpu_sample: Optional[GpuSample],
         usage: Optional[Dict[str, Any]] = None,
+        task_type: str = "chat",
     ) -> None:
         """Publish telemetry after a streaming call completes successfully."""
         latency = time.perf_counter() - t0
@@ -353,9 +407,9 @@ class InstrumentedEngine(InferenceEngine):
             )
             reported_total = usage_data.get("total_tokens")
             total_tokens = (
-                prompt_tokens + completion_tokens
-                if reported_total is None
-                else reported_total
+                reported_total
+                if reported_total is not None and reported_total > 0
+                else prompt_tokens + completion_tokens
             )
 
         ttft = token_timestamps[0] - t0 if token_timestamps else 0.0
@@ -427,7 +481,7 @@ class InstrumentedEngine(InferenceEngine):
             else 0.0
         )
 
-        engine_id = getattr(self._inner, "engine_id", "unknown")
+        engine_id = self._resolve_leaf_engine_id(model)
         record = TelemetryRecord(
             timestamp=timestamp,
             model_id=model,
@@ -467,6 +521,7 @@ class InstrumentedEngine(InferenceEngine):
             energy_basis=energy_basis,
             tokens_per_joule=tokens_per_joule,
             token_counting_version=TOKEN_COUNTING_VERSION,
+            task_type=task_type,
         )
 
         event_data = {
@@ -515,8 +570,11 @@ class InstrumentedEngine(InferenceEngine):
 
         energy_sample: Optional[Any] = None
         gpu_sample: Optional[GpuSample] = None
+        task_type = str(kwargs.pop("task_type", "chat") or "chat")
+        leaf_engine_id = self._resolve_leaf_engine_id(model)
+        measure_local = self._should_measure_local_energy(leaf_engine_id, model)
 
-        if self._energy_monitor is not None:
+        if measure_local and self._energy_monitor is not None:
             with self._energy_monitor.sample() as energy_sample:
                 async for token in self._inner.stream(
                     messages,
@@ -528,7 +586,7 @@ class InstrumentedEngine(InferenceEngine):
                     token_timestamps.append(time.perf_counter())
                     token_count += 1
                     yield token
-        elif self._gpu_monitor is not None:
+        elif measure_local and self._gpu_monitor is not None:
             with self._gpu_monitor.sample() as gpu_sample:
                 async for token in self._inner.stream(
                     messages,
@@ -560,6 +618,7 @@ class InstrumentedEngine(InferenceEngine):
             fallback_token_count=token_count,
             energy_sample=energy_sample,
             gpu_sample=gpu_sample,
+            task_type=task_type,
         )
 
     async def stream_full(
@@ -591,8 +650,11 @@ class InstrumentedEngine(InferenceEngine):
         usage: Optional[Dict[str, Any]] = None
         energy_sample: Optional[Any] = None
         gpu_sample: Optional[GpuSample] = None
+        task_type = str(kwargs.pop("task_type", "chat") or "chat")
+        leaf_engine_id = self._resolve_leaf_engine_id(model)
+        measure_local = self._should_measure_local_energy(leaf_engine_id, model)
 
-        if self._energy_monitor is not None:
+        if measure_local and self._energy_monitor is not None:
             with self._energy_monitor.sample() as energy_sample:
                 async for chunk in self._inner.stream_full(
                     messages,
@@ -607,7 +669,7 @@ class InstrumentedEngine(InferenceEngine):
                     if chunk.usage is not None:
                         usage = chunk.usage
                     yield chunk
-        elif self._gpu_monitor is not None:
+        elif measure_local and self._gpu_monitor is not None:
             with self._gpu_monitor.sample() as gpu_sample:
                 async for chunk in self._inner.stream_full(
                     messages,
@@ -646,6 +708,7 @@ class InstrumentedEngine(InferenceEngine):
             energy_sample=energy_sample,
             gpu_sample=gpu_sample,
             usage=usage,
+            task_type=task_type,
         )
 
     def list_models(self) -> List[str]:

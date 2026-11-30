@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type {
   Conversation,
   ChatMessage,
+  ContextProvenance,
   LiveEnergyMetrics,
   LogEntry,
   ModelInfo,
@@ -14,9 +15,54 @@ import type {
   ToolCallInfo,
   TokenUsage,
 } from '../types';
-import type { ManagedAgent } from './api';
+import type { ManagedAgent, ServerConversation, ServerConversationMessage } from './api';
+import {
+  listServerConversations,
+  createServerConversation,
+  getServerConversation,
+  patchServerConversation,
+  deleteServerConversation,
+  appendServerMessage,
+  getConversationEventsUrl,
+} from './api';
 import { isEmbedOnlyModel } from './model-capabilities';
 import { serializeToolCallArguments } from './tool-call';
+
+function mapServerMessage(m: ServerConversationMessage): ChatMessage {
+  return {
+    id: m.id,
+    role: m.role,
+    content: m.content,
+    timestamp: (m.created_at || 0) * 1000,
+    context: m.context ?? undefined,
+    telemetry:
+      m.model_id || m.tok_per_sec || m.latency_ms
+        ? {
+          model_id: m.model_id || undefined,
+          tokens_per_sec: m.tok_per_sec ?? undefined,
+          total_ms: m.latency_ms ?? undefined,
+        }
+        : undefined,
+  };
+}
+
+function mapServerConversation(c: ServerConversation): Conversation {
+  return {
+    id: c.id,
+    title: c.title,
+    createdAt: (c.created_at || 0) * 1000,
+    updatedAt: (c.updated_at || 0) * 1000,
+    model: c.model_id || '',
+    messages: (c.messages ?? []).map(mapServerMessage),
+    memoryEnabled: c.memory_enabled,
+    source: c.source,
+    externalChatId: c.external_chat_id,
+    telegramActive: c.telegram_active,
+    lastExtractedMsgId: c.last_extracted_msg_id,
+    lastPromptedMsgId: c.last_prompted_msg_id,
+    lastPromptedAt: c.last_prompted_at,
+  };
+}
 
 export interface CachedConnector {
   connector_id: string;
@@ -36,11 +82,6 @@ export interface AgentEvent {
 
 const CONVERSATIONS_KEY = 'openjarvis-conversations';
 const SETTINGS_KEY = 'openjarvis-settings';
-const OPTIN_KEY = 'openjarvis-optin';
-const OPTIN_NAME_KEY = 'openjarvis-display-name';
-const OPTIN_EMAIL_KEY = 'openjarvis-email';
-const OPTIN_ANONID_KEY = 'openjarvis-anon-id';
-const OPTIN_SEEN_KEY = 'openjarvis-optin-seen';
 
 interface ConversationStore {
   version: 1;
@@ -178,16 +219,10 @@ interface AppState {
   // System panel
   systemPanelOpen: boolean;
 
-  // Opt-in sharing
-  optInEnabled: boolean;
-  optInDisplayName: string;
-  optInEmail: string;
-  optInAnonId: string;
-  optInModalSeen: boolean;
-  optInModalOpen: boolean;
-
   // Actions: conversations
   loadConversations: () => void;
+  syncConversationsFromServer: () => Promise<void>;
+  connectConversationEvents: () => () => void;
   importOverlayConversation: () => Promise<void>;
   createConversation: (model?: string) => string;
   selectConversation: (id: string) => void;
@@ -204,7 +239,9 @@ interface AppState {
     researchTraces?: ResearchSearchTrace[],
     researchSources?: ResearchSource[],
     reasoning?: string,
+    context?: ContextProvenance,
   ) => void;
+  setConversationMemoryEnabled: (conversationId: string, enabled: boolean) => void;
   setStreamState: (state: Partial<StreamState>) => void;
   resetStream: () => void;
 
@@ -255,11 +292,6 @@ interface AppState {
   addAgentEvent: (event: AgentEvent) => void;
   clearAgentEvents: () => void;
 
-  // Actions: opt-in sharing
-  setOptIn: (enabled: boolean, displayName: string, email: string) => void;
-  setOptInModalOpen: (open: boolean) => void;
-  markOptInModalSeen: () => void;
-
   // Logs
   logEntries: LogEntry[];
   addLogEntry: (entry: LogEntry) => void;
@@ -297,13 +329,6 @@ export const useAppStore = create<AppState>((set, get) => {
     sidebarOpen: true,
     systemPanelOpen: true,
 
-    optInEnabled: localStorage.getItem(OPTIN_KEY) === 'true',
-    optInDisplayName: localStorage.getItem(OPTIN_NAME_KEY) || '',
-    optInEmail: localStorage.getItem(OPTIN_EMAIL_KEY) || '',
-    optInAnonId: localStorage.getItem(OPTIN_ANONID_KEY) || crypto.randomUUID(),
-    optInModalSeen: localStorage.getItem(OPTIN_SEEN_KEY) === 'true',
-    optInModalOpen: false,
-
     // ── Conversations ───────────────────────────────────────────────
 
     loadConversations: () => {
@@ -314,6 +339,145 @@ export const useAppStore = create<AppState>((set, get) => {
         ),
         activeId: store.activeId,
       });
+    },
+
+    syncConversationsFromServer: async () => {
+      try {
+        // Clear legacy localStorage conversations once on first server-backed load
+        const migKey = 'openjarvis-conversations-migrated-v1';
+        if (typeof localStorage !== 'undefined' && !localStorage.getItem(migKey)) {
+          localStorage.removeItem(CONVERSATIONS_KEY);
+          localStorage.setItem(migKey, '1');
+        }
+        const serverList = await listServerConversations(100);
+        const mapped = serverList.map(mapServerConversation);
+        const curActive = get().activeId;
+        const activeExists = curActive && mapped.some((c) => c.id === curActive);
+        const nextActive = activeExists ? curActive : (mapped[0]?.id ?? null);
+
+        // Keep local cache aligned with server list
+        const nextRecord: Record<string, Conversation> = {};
+        for (const c of mapped) nextRecord[c.id] = c;
+        saveConversations({ version: 1, conversations: nextRecord, activeId: nextActive });
+        set({ conversations: mapped, activeId: nextActive });
+
+        if (nextActive) {
+          const full = await getServerConversation(nextActive);
+          const fullConv = mapServerConversation(full);
+          nextRecord[fullConv.id] = fullConv;
+          saveConversations({ version: 1, conversations: nextRecord, activeId: nextActive });
+          set({
+            messages: fullConv.messages,
+            conversations: mapped.map((c) => (c.id === fullConv.id ? fullConv : c)),
+          });
+          if (fullConv.model) {
+            set({ selectedModel: fullConv.model });
+          }
+        } else {
+          set({ messages: [] });
+        }
+      } catch {
+        // Server offline — keep current state
+      }
+    },
+
+    connectConversationEvents: () => {
+      if (typeof EventSource === 'undefined') return () => { };
+      let es: EventSource | null = null;
+      let hadError = false;
+      try {
+        es = new EventSource(getConversationEventsUrl());
+      } catch {
+        return () => { };
+      }
+
+      const refreshActiveAndList = () => {
+        get().syncConversationsFromServer().catch(() => { });
+      };
+
+      es.onopen = () => {
+        // Reconnect resync: after sleep or server restart, pull missed Telegram messages
+        if (hadError) {
+          hadError = false;
+          refreshActiveAndList();
+        }
+      };
+
+      es.onerror = () => {
+        hadError = true;
+      };
+
+      es.addEventListener('message_created', (ev: MessageEvent) => {
+        try {
+          const data = JSON.parse(ev.data);
+          const cid = data.conversation_id as string | undefined;
+          const msg = data.message as ServerConversationMessage | undefined;
+          const convMeta = data.conversation as ServerConversation | undefined;
+          if (!cid || !msg) return;
+
+          const mappedMsg = mapServerMessage(msg);
+          const state = get();
+          let updatedConvs = [...state.conversations];
+          const idx = updatedConvs.findIndex((c) => c.id === cid);
+          if (idx >= 0) {
+            const existing = updatedConvs[idx];
+            const already = existing.messages.some((m) => m.id === mappedMsg.id);
+            const nextMsgs = already ? existing.messages : [...existing.messages, mappedMsg];
+            updatedConvs[idx] = {
+              ...existing,
+              ...(convMeta ? mapServerConversation(convMeta) : {}),
+              messages: nextMsgs,
+            };
+          } else if (convMeta) {
+            updatedConvs.unshift({
+              ...mapServerConversation(convMeta),
+              messages: [mappedMsg],
+            });
+          }
+          updatedConvs.sort((a, b) => b.updatedAt - a.updatedAt);
+
+          if (state.activeId === cid) {
+            const alreadyInActive = state.messages.some((m) => m.id === mappedMsg.id);
+            set({
+              conversations: updatedConvs,
+              messages: alreadyInActive ? state.messages : [...state.messages, mappedMsg],
+            });
+          } else {
+            set({ conversations: updatedConvs });
+          }
+        } catch {
+          // ignore malformed SSE frame
+        }
+      });
+
+      es.addEventListener('conversation_updated', () => {
+        refreshActiveAndList();
+      });
+
+      es.addEventListener('conversation_deleted', (ev: MessageEvent) => {
+        try {
+          const data = JSON.parse(ev.data);
+          const cid = data.conversation_id as string | undefined;
+          if (!cid) return;
+          const next = get().conversations.filter((c) => c.id !== cid);
+          const activeId = get().activeId === cid ? (next[0]?.id ?? null) : get().activeId;
+          set({ conversations: next, activeId });
+        } catch {
+          // ignore
+        }
+      });
+
+      es.addEventListener('extraction_completed', () => {
+        refreshActiveAndList();
+      });
+
+      return () => {
+        try {
+          es?.close();
+        } catch {
+          // ignore
+        }
+      };
     },
 
     importOverlayConversation: async () => {
@@ -327,12 +491,6 @@ export const useAppStore = create<AppState>((set, get) => {
         const existing = store.conversations[overlay.id];
         // Only update if the overlay has newer/more messages
         if (existing && existing.messages.length >= overlay.messages.length) return;
-        // Track first use of overlay for this conversation
-        if (!existing) {
-          import('../lib/analytics').then(({ track }) => {
-            track('feature_used', { feature_name: 'overlay' });
-          });
-        }
         store.conversations[overlay.id] = {
           id: overlay.id,
           title: overlay.title || 'Overlay chat',
@@ -372,6 +530,12 @@ export const useAppStore = create<AppState>((set, get) => {
         activeId: conv.id,
         messages: [],
       });
+      createServerConversation({
+        id: conv.id,
+        title: conv.title,
+        model_id: conv.model,
+        memory_enabled: conv.memoryEnabled ?? true,
+      }).catch(() => { });
       return conv.id;
     },
 
@@ -379,11 +543,23 @@ export const useAppStore = create<AppState>((set, get) => {
       const store = loadConversations();
       store.activeId = id;
       saveConversations(store);
-      const conv = store.conversations[id];
+      const conv = store.conversations[id] ?? get().conversations.find((c) => c.id === id);
       set({
         activeId: id,
         messages: conv ? conv.messages : [],
+        ...(conv?.model ? { selectedModel: conv.model } : {}),
       });
+      getServerConversation(id)
+        .then((full) => {
+          if (get().activeId !== id) return;
+          const mapped = mapServerConversation(full);
+          set((s) => ({
+            messages: mapped.messages,
+            conversations: s.conversations.map((c) => (c.id === id ? mapped : c)),
+            ...(mapped.model ? { selectedModel: mapped.model } : {}),
+          }));
+        })
+        .catch(() => { });
     },
 
     deleteConversation: (id: string) => {
@@ -408,6 +584,7 @@ export const useAppStore = create<AppState>((set, get) => {
         activeId: store.activeId,
         messages: activeConv ? activeConv.messages : [],
       });
+      deleteServerConversation(id).catch(() => { });
     },
 
     loadMessages: (conversationId: string | null) => {
@@ -440,6 +617,15 @@ export const useAppStore = create<AppState>((set, get) => {
       } else {
         set({ conversations });
       }
+      if (message.role === 'user' && message.content.trim()) {
+        appendServerMessage(conversationId, {
+          id: message.id,
+          role: 'user',
+          content: message.content,
+          model_id: get().selectedModel || '',
+          mirror_to_telegram: true,
+        }).catch(() => { });
+      }
     },
 
     updateLastAssistant: (
@@ -452,6 +638,7 @@ export const useAppStore = create<AppState>((set, get) => {
       researchTraces?: ResearchSearchTrace[],
       researchSources?: ResearchSource[],
       reasoning?: string,
+      context?: ContextProvenance,
     ) => {
       const store = loadConversations();
       const conv = store.conversations[conversationId];
@@ -466,12 +653,28 @@ export const useAppStore = create<AppState>((set, get) => {
         if (audio) lastMsg.audio = audio;
         if (researchTraces) lastMsg.researchTraces = researchTraces;
         if (researchSources) lastMsg.researchSources = researchSources;
+        if (context) lastMsg.context = context;
         conv.updatedAt = Date.now();
         saveConversations(store);
         if (get().activeId === conversationId) {
           set({ messages: [...conv.messages] });
         }
       }
+    },
+
+    setConversationMemoryEnabled: (conversationId: string, enabled: boolean) => {
+      const store = loadConversations();
+      const conv = store.conversations[conversationId];
+      if (!conv) return;
+      conv.memoryEnabled = enabled;
+      conv.updatedAt = Date.now();
+      saveConversations(store);
+      set({
+        conversations: Object.values(store.conversations).sort(
+          (a, b) => b.updatedAt - a.updatedAt,
+        ),
+      });
+      patchServerConversation(conversationId, { memory_enabled: enabled }).catch(() => { });
     },
 
     setStreamState: (partial: Partial<StreamState>) => {
@@ -520,7 +723,23 @@ export const useAppStore = create<AppState>((set, get) => {
         return { models };
       }),
     setModelsLoading: (loading: boolean) => set({ modelsLoading: loading }),
-    setSelectedModel: (model: string) => set({ selectedModel: model }),
+    setSelectedModel: (model: string) => {
+      set({ selectedModel: model });
+      const activeId = get().activeId;
+      if (activeId && model) {
+        const store = loadConversations();
+        if (store.conversations[activeId]) {
+          store.conversations[activeId].model = model;
+          saveConversations(store);
+        }
+        set((s) => ({
+          conversations: s.conversations.map((c) =>
+            c.id === activeId ? { ...c, model } : c,
+          ),
+        }));
+        patchServerConversation(activeId, { model_id: model }).catch(() => { });
+      }
+    },
     setServerInfo: (info: ServerInfo | null) => set({ serverInfo: info }),
     setSavings: (data: SavingsData | null) => set({ savings: data }),
     incrementSavings: (usage: TokenUsage) => {
@@ -589,22 +808,6 @@ export const useAppStore = create<AppState>((set, get) => {
     // ── Model loading ───────────────────────────────────────────────
     modelLoading: false,
     setModelLoading: (loading) => set({ modelLoading: loading }),
-
-    // ── Opt-in sharing ──────────────────────────────────────────────
-
-    setOptIn: (enabled: boolean, displayName: string, email: string) => {
-      const anonId = get().optInAnonId;
-      localStorage.setItem(OPTIN_KEY, String(enabled));
-      localStorage.setItem(OPTIN_NAME_KEY, displayName);
-      localStorage.setItem(OPTIN_EMAIL_KEY, email);
-      localStorage.setItem(OPTIN_ANONID_KEY, anonId);
-      set({ optInEnabled: enabled, optInDisplayName: displayName, optInEmail: email });
-    },
-    setOptInModalOpen: (open: boolean) => set({ optInModalOpen: open }),
-    markOptInModalSeen: () => {
-      localStorage.setItem(OPTIN_SEEN_KEY, 'true');
-      set({ optInModalSeen: true });
-    },
   };
 });
 

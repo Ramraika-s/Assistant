@@ -144,17 +144,17 @@ class OllamaEmbedder:
         return [self.embed(t) for t in texts]
 
 
-def default_embedder() -> Optional[OllamaEmbedder]:
-    """Return an ``OllamaEmbedder`` if the daemon and default model are up.
+def default_embedder() -> Optional[object]:
+    """Return the managed Qwen3-Embedding-0.6B client (:8081) when available."""
+    try:
+        from openjarvis.engine.retrieval_daemons import get_embedding_client
 
-    Ingestion call sites use this so chunks get embedded whenever an embedder
-    is actually reachable, and fall back to lexical-only rows (``None``)
-    otherwise. Query-side hybrid search does the same probe, so the two ends
-    stay in step: if this returns ``None`` at ingest, ``_vector_recall`` finds
-    no rows to score either way.
-    """
-    embedder = OllamaEmbedder()
-    return embedder if embedder.is_available() else None
+        client = get_embedding_client()
+        if client.is_available():
+            return client
+    except Exception as exc:
+        logger.debug("Qwen3EmbeddingClient unavailable: %s", exc)
+    return None
 
 
 # ---------------------------------------------------------------------------

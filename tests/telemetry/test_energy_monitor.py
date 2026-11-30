@@ -94,6 +94,10 @@ class TestCreateEnergyMonitor:
                 "openjarvis.telemetry.energy_rapl.RaplEnergyMonitor.available",
                 return_value=False,
             ),
+            patch(
+                "openjarvis.telemetry.energy_hwmon.LinuxHwmonEnergyMonitor.available",
+                return_value=False,
+            ),
         ):
             result = create_energy_monitor()
             assert result is None
@@ -237,6 +241,10 @@ class TestCreateEnergyMonitor:
             patch(
                 "openjarvis.telemetry.energy_rapl.RaplEnergyMonitor.available",
                 side_effect=rapl_available,
+            ),
+            patch(
+                "openjarvis.telemetry.energy_hwmon.LinuxHwmonEnergyMonitor.available",
+                return_value=False,
             ),
         ):
             result = create_energy_monitor(prefer_vendor="cpu_rapl")

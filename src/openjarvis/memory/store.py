@@ -16,11 +16,12 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Iterator, List
+from typing import Any, Dict, Iterable, Iterator, List
 
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.registry import FactStoreRegistry
@@ -124,6 +125,13 @@ def _cross_process_lock(lock_path: Path) -> Iterator[None]:
         f.close()
 
 
+def _legacy_fact_id(text: str) -> str:
+    """Deterministic UUID5 for legacy JSONL rows that lacked an id field."""
+    return str(
+        uuid.uuid5(uuid.NAMESPACE_URL, f"openjarvis-fact:{text.strip().lower()}")
+    )
+
+
 @dataclass(slots=True)
 class Fact:
     """A single durable memory entry."""
@@ -133,6 +141,7 @@ class Fact:
     created_at: float = 0.0
     # Provenance tier: one of the TRUST_* constants above ("" for legacy rows).
     trust: str = ""
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
     @property
     def trusted_for_recall(self) -> bool:
@@ -260,12 +269,14 @@ class LocalFactStore(FactStore):
             fact_text = str(obj.get("text", "")).strip()
             if not fact_text:
                 continue
+            fact_id = str(obj.get("id", "")).strip() or _legacy_fact_id(fact_text)
             facts.append(
                 Fact(
                     text=fact_text,
                     source=str(obj.get("source", "")),
                     created_at=float(obj.get("created_at", 0.0) or 0.0),
                     trust=str(obj.get("trust", "")),
+                    id=fact_id,
                 )
             )
         return facts
@@ -385,6 +396,98 @@ class LocalFactStore(FactStore):
         with self._lock:
             self._sync_from_disk_locked()
             return len(self._facts)
+
+    def update(self, fact_id: str, new_text: str, source: str = "") -> bool:
+        """Atomically update a fact's text by its stable UUID."""
+        new_text = (new_text or "").strip()
+        if not fact_id or not new_text:
+            return False
+        with self._lock, _cross_process_lock(self._lock_path()):
+            self._sync_from_disk_locked()
+            for fact in self._facts:
+                if fact.id == fact_id:
+                    fact.text = new_text
+                    if source:
+                        fact.source = source
+                    self._flush()
+                    return True
+        return False
+
+    def delete_by_id(self, fact_id: str) -> bool:
+        """Atomically delete a fact by its stable UUID."""
+        if not fact_id:
+            return False
+        with self._lock, _cross_process_lock(self._lock_path()):
+            self._sync_from_disk_locked()
+            before = len(self._facts)
+            self._facts = [f for f in self._facts if f.id != fact_id]
+            if len(self._facts) == before:
+                return False
+            self._flush()
+            return True
+
+    def apply_operations(
+        self,
+        operations: Iterable[Dict[str, Any]],
+        *,
+        source: str = "extract",
+        trust: str = TRUST_AUTO,
+    ) -> Dict[str, int]:
+        """Atomically apply structured ADD / UPDATE / NOOP fact operations."""
+        counts = {"added": 0, "updated": 0, "noop": 0}
+        ops_list = list(operations)
+        if not ops_list:
+            return counts
+
+        trust = (trust or TRUST_AUTO).strip().lower()
+        with self._lock, _cross_process_lock(self._lock_path()):
+            self._sync_from_disk_locked()
+            changed = False
+            by_id = {f.id: f for f in self._facts}
+            seen_lower = {f.text.lower(): f for f in self._facts}
+
+            for op in ops_list:
+                action = str(op.get("op", "NOOP")).strip().upper()
+                text = str(op.get("text", "")).strip()
+                target_id = str(op.get("id", "")).strip()
+
+                if action == "UPDATE" and target_id and text and target_id in by_id:
+                    existing = by_id[target_id]
+                    if existing.text != text:
+                        seen_lower.pop(existing.text.lower(), None)
+                        existing.text = text
+                        if source:
+                            existing.source = source
+                        seen_lower[text.lower()] = existing
+                        counts["updated"] += 1
+                        changed = True
+                    else:
+                        counts["noop"] += 1
+                elif action == "ADD" and text:
+                    lowered = text.lower()
+                    if lowered in seen_lower:
+                        counts["noop"] += 1
+                    else:
+                        new_fact = Fact(
+                            text=text,
+                            source=source,
+                            created_at=time.time(),
+                            trust=trust,
+                        )
+                        self._facts.append(new_fact)
+                        by_id[new_fact.id] = new_fact
+                        seen_lower[lowered] = new_fact
+                        counts["added"] += 1
+                        changed = True
+                else:
+                    counts["noop"] += 1
+
+            if changed:
+                if len(self._facts) > self._max_facts:
+                    self._facts = self._facts[-self._max_facts :]
+                self._flush()
+
+        return counts
 
     @property
     def path(self) -> Path:

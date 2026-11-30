@@ -638,23 +638,10 @@ def serve(
     # Create app
     from openjarvis.server.app import create_app
 
-    # Automatic long-term memory service (background fact extraction).
+    # Silent per-turn background fact extraction is disabled in favor of
+    # explicit on-demand extraction (/v1/conversations/{id}/extract-facts and
+    # Telegram /extract) so local :8080 streams are never contended.
     memory_service = None
-    try:
-        from openjarvis.memory import build_memory_service
-
-        memory_service = build_memory_service(
-            config,
-            engine,
-            model_name,
-            event_bus=bus,
-        )
-        if memory_service is not None:
-            memory_service.start()
-            console.print("  Memory svc: [cyan]active[/cyan]")
-    except Exception as exc:
-        logger.debug("Memory service init failed: %s", exc)
-        memory_service = None
 
     # Set up agent manager
     agent_manager = None

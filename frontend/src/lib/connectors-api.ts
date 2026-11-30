@@ -160,3 +160,19 @@ export async function triggerSync(id: string): Promise<{ connector_id: string; c
   }
   return res.json();
 }
+
+export async function cancelSync(id: string): Promise<{ connector_id: string; status: string }> {
+  const res = await apiFetch(`/v1/connectors/${encodeURIComponent(id)}/sync/cancel`, {
+    method: 'POST',
+  });
+  if (!res.ok) throw new Error(`Cancel sync failed: ${res.status}`);
+  return res.json();
+}
+
+export async function reindexAllConnectors(): Promise<{ status: string; connectors: string[] }> {
+  const res = await apiFetch(`/v1/connectors/reindex-all`, {
+    method: 'POST',
+  });
+  if (!res.ok) throw new Error(`Re-index failed: ${res.status}`);
+  return res.json();
+}

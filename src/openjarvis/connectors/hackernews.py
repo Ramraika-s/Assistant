@@ -39,14 +39,44 @@ class HackerNewsConnector(BaseConnector):
     display_name = "Hacker News"
     auth_type = "local"
 
-    def __init__(self) -> None:
+    def __init__(self, *, config_path: Optional[str] = None) -> None:
+        from pathlib import Path
+
+        self._config_path_override = Path(config_path) if config_path else None
         self._status = SyncStatus()
 
+    def _config_file(self):
+        if self._config_path_override is not None:
+            return self._config_path_override
+        from openjarvis.core.paths import get_config_dir
+
+        return get_config_dir() / "connectors" / "hackernews.json"
+
+    def connect(self) -> None:
+        """Persist opt-in enabled state for Hacker News."""
+        from openjarvis.security.file_utils import secure_write_json
+
+        secure_write_json(self._config_file(), {"enabled": True})
+
     def is_connected(self) -> bool:
-        return True
+        import json
+
+        cfg = self._config_file()
+        if not cfg.is_file():
+            return False
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            return bool(data.get("enabled"))
+        except Exception:
+            return False
 
     def disconnect(self) -> None:
-        pass  # No credentials to revoke
+        cfg = self._config_file()
+        if cfg.exists():
+            try:
+                cfg.unlink()
+            except OSError:
+                pass
 
     def sync(
         self, *, since: Optional[datetime] = None, cursor: Optional[str] = None

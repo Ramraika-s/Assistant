@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import logging
 import re as _re
@@ -1844,9 +1845,20 @@ def create_agent_manager_router(
 
     # ── Channel bindings ─────────────────────────────────────
 
+    def _mask_binding(binding: dict) -> dict:
+        out = dict(binding)
+        cfg = dict(out.get("config") or {})
+        if out.get("channel_type") == "telegram" and cfg.get("bot_token"):
+            from openjarvis.channels.telegram import mask_bot_token
+
+            cfg["bot_token"] = mask_bot_token(str(cfg["bot_token"]))
+        out["config"] = cfg
+        return out
+
     @agents_router.get("/{agent_id}/channels")
     async def list_channels(agent_id: str):
-        return {"bindings": manager.list_channel_bindings(agent_id)}
+        bindings = manager.list_channel_bindings(agent_id)
+        return {"bindings": [_mask_binding(b) for b in bindings]}
 
     @agents_router.post("/{agent_id}/channels")
     async def bind_channel(
@@ -1855,11 +1867,76 @@ def create_agent_manager_router(
         request: Request,
     ):
         if not manager.get_agent(agent_id):
-            raise HTTPException(status_code=404, detail="Agent not found")
+            if agent_id == "default":
+                manager.create_agent(
+                    name="Assistant",
+                    agent_id="default",
+                    agent_type="orchestrator",
+                )
+            else:
+                raise HTTPException(status_code=404, detail="Agent not found")
+
+        cfg = dict(req.config or {})
+        if req.channel_type == "telegram":
+            from openjarvis.channels.telegram import (
+                TelegramChannel,
+                TelegramUnifiedBridge,
+                parse_allowed_chat_ids,
+                validate_bot_token,
+            )
+
+            try:
+                allowed = parse_allowed_chat_ids(cfg.get("allowed_chat_ids", ""))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            bot_token = str(cfg.get("bot_token", "") or "").strip()
+            try:
+                bot_info = await asyncio.to_thread(validate_bot_token, bot_token)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            cfg["bot_token"] = bot_token
+            cfg["allowed_chat_ids"] = ",".join(allowed)
+            if bot_info.get("username"):
+                cfg["bot_username"] = bot_info["username"]
+
+            # Remove prior telegram bindings on this agent before saving fresh config
+            for existing in manager.list_channel_bindings(agent_id):
+                if existing.get("channel_type") == "telegram":
+                    manager.unbind_channel(existing["id"])
+
+            binding = manager.bind_channel(
+                agent_id,
+                channel_type="telegram",
+                config=cfg,
+                routing_mode=req.routing_mode,
+            )
+
+            # Stop any existing Telegram poller before starting the new one
+            old_ch = getattr(request.app.state, "telegram_channel", None)
+            if old_ch is not None:
+                try:
+                    await asyncio.to_thread(old_ch.disconnect)
+                except Exception:
+                    pass
+
+            channel = TelegramChannel(
+                bot_token=bot_token,
+                allowed_chat_ids=cfg["allowed_chat_ids"],
+                bus=getattr(request.app.state, "bus", None),
+            )
+            bridge = TelegramUnifiedBridge(request.app, channel)
+            channel.on_message(bridge.handle_incoming_sync)
+            channel.connect()
+            request.app.state.telegram_channel = channel
+            request.app.state.telegram_bridge = bridge
+            return _mask_binding(binding)
+
         binding = manager.bind_channel(
             agent_id,
             channel_type=req.channel_type,
-            config=req.config,
+            config=cfg,
             routing_mode=req.routing_mode,
         )
 
@@ -1918,138 +1995,6 @@ def create_agent_manager_router(
                 except Exception as exc:
                     logger.warning("Failed to start iMessage daemon: %s", exc)
 
-        # Initialize SendBlue channel if binding sendblue
-        if req.channel_type == "sendblue":
-            config = req.config or {}
-            api_key_id = config.get("api_key_id", "")
-            api_secret_key = config.get("api_secret_key", "")
-            from_number = config.get("from_number", "")
-            if api_key_id and api_secret_key:
-                try:
-                    from openjarvis.channels.sendblue import (
-                        SendBlueChannel,
-                    )
-
-                    sb_channel = SendBlueChannel(
-                        api_key_id=api_key_id,
-                        api_secret_key=api_secret_key,
-                        from_number=from_number,
-                    )
-                    sb_channel.connect()
-                    # Store on app state so webhook route can use it
-                    request.app.state.sendblue_channel = sb_channel
-
-                    # Create or update the channel bridge
-                    bridge = getattr(request.app.state, "channel_bridge", None)
-                    if bridge and hasattr(bridge, "_channels"):
-                        bridge._channels["sendblue"] = sb_channel
-                    else:
-                        # Create a new ChannelBridge with DeepResearch
-                        from openjarvis.server.channel_bridge import (
-                            ChannelBridge,
-                        )
-                        from openjarvis.server.session_store import (
-                            SessionStore,
-                        )
-
-                        session_store = SessionStore()
-                        engine = getattr(request.app.state, "engine", None)
-                        dr_agent = None
-                        if engine:
-                            tools = _build_deep_research_tools(engine=engine, model="")
-                            if tools:
-                                from openjarvis.agents.deep_research import (
-                                    DeepResearchAgent,
-                                )
-
-                                model_name = getattr(engine, "_model", "") or getattr(
-                                    request.app.state,
-                                    "model",
-                                    "",
-                                )
-                                dr_agent = DeepResearchAgent(
-                                    engine=engine,
-                                    model=model_name,
-                                    tools=tools,
-                                    bus=getattr(request.app.state, "bus", None),
-                                    capability_policy=getattr(
-                                        request.app.state,
-                                        "capability_policy",
-                                        None,
-                                    ),
-                                    rate_limiter=getattr(
-                                        request.app.state, "rate_limiter", None
-                                    ),
-                                    agent_id=agent_id,
-                                    interactive=True,
-                                    confirm_callback=None,
-                                )
-                        bus = getattr(request.app.state, "bus", None)
-                        if bus is None:
-                            from openjarvis.core.events import EventBus
-
-                            bus = EventBus()
-                        bridge = ChannelBridge(
-                            channels={"sendblue": sb_channel},
-                            session_store=session_store,
-                            bus=bus,
-                            agent_manager=manager,
-                            deep_research_agent=dr_agent,
-                        )
-                        request.app.state.channel_bridge = bridge
-
-                    logger.info(
-                        "SendBlue channel connected: %s",
-                        from_number,
-                    )
-                except Exception as exc:
-                    logger.warning("Failed to init SendBlue channel: %s", exc)
-
-        # Start Slack via slack-bolt Socket Mode
-        if req.channel_type == "slack":
-            config = req.config or {}
-            bot_token = config.get("bot_token", "")
-            app_token = config.get("app_token", "")
-            if bot_token and app_token:
-                try:
-                    from openjarvis.channels.slack_daemon import (
-                        start_slack_daemon,
-                    )
-                    from openjarvis.channels.slack_daemon import (
-                        stop_daemon as stop_slack,
-                    )
-
-                    # Stop any existing daemon first
-                    stop_slack()
-
-                    # Spawn as subprocess (reliable)
-                    srv_model = (
-                        getattr(
-                            getattr(
-                                request.app.state,
-                                "engine",
-                                None,
-                            ),
-                            "_model",
-                            "qwen3.5:9b",
-                        )
-                        or "qwen3.5:9b"
-                    )
-                    pid = start_slack_daemon(
-                        bot_token=bot_token,
-                        app_token=app_token,
-                        model=srv_model,
-                    )
-                    logger.info(
-                        "Slack daemon started (PID %d)",
-                        pid,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to start Slack: %s",
-                        exc,
-                    )
-
         return binding
 
     @agents_router.delete("/{agent_id}/channels/{binding_id}")
@@ -2068,12 +2013,12 @@ def create_agent_manager_router(
                     )
 
                     stop_daemon()
-                elif ch_type == "slack":
-                    from openjarvis.channels.slack_daemon import (
-                        stop_daemon as stop_slack_daemon,
-                    )
-
-                    stop_slack_daemon()
+                elif ch_type == "telegram":
+                    tg = getattr(request.app.state, "telegram_channel", None)
+                    if tg is not None:
+                        await asyncio.to_thread(tg.disconnect)
+                        request.app.state.telegram_channel = None
+                        request.app.state.telegram_bridge = None
         except Exception:
             pass
         manager.unbind_channel(binding_id)
@@ -2425,183 +2370,9 @@ def create_agent_manager_router(
 
         return get_credential_status(tool_name)
 
-    # ── SendBlue auto-setup helpers ─────────────────────────
-
-    sendblue_router = APIRouter(prefix="/v1/channels/sendblue", tags=["sendblue"])
-
-    @sendblue_router.post("/verify")
-    async def sendblue_verify(request: Request):
-        """Verify SendBlue credentials and return assigned phone lines."""
-        body = await request.json()
-        api_key_id = body.get("api_key_id", "")
-        api_secret_key = body.get("api_secret_key", "")
-        if not api_key_id or not api_secret_key:
-            raise HTTPException(
-                status_code=400,
-                detail="api_key_id and api_secret_key are required",
-            )
-
-        import httpx
-
-        try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.get(
-                    "https://api.sendblue.co/api/lines",
-                    headers={
-                        "sb-api-key-id": api_key_id,
-                        "sb-api-secret-key": api_secret_key,
-                    },
-                )
-            if resp.status_code == 401:
-                raise HTTPException(
-                    status_code=401,
-                    detail="Invalid SendBlue credentials",
-                )
-            if resp.status_code >= 400:
-                raise HTTPException(
-                    status_code=resp.status_code,
-                    detail=f"SendBlue API error: {resp.text[:200]}",
-                )
-            data = resp.json()
-            # data might be a list of lines or {"lines": [...]}
-            lines = (
-                data
-                if isinstance(data, list)
-                else data.get("lines", data.get("data", []))
-            )
-            numbers = []
-            for line in lines:
-                if isinstance(line, str):
-                    num = line
-                elif isinstance(line, dict):
-                    num = (
-                        line.get("number")
-                        or line.get("phone_number")
-                        or line.get("from_number")
-                    )
-                else:
-                    num = None
-                if num:
-                    numbers.append(num)
-            return {
-                "valid": True,
-                "numbers": numbers,
-                "raw": data,
-            }
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Failed to reach SendBlue: {exc}",
-            )
-
-    @sendblue_router.post("/register-webhook")
-    async def sendblue_register_webhook(request: Request):
-        """Auto-register the /webhooks/sendblue endpoint with SendBlue."""
-        body = await request.json()
-        api_key_id = body.get("api_key_id", "")
-        api_secret_key = body.get("api_secret_key", "")
-        webhook_url = body.get("webhook_url", "")
-        if not webhook_url:
-            raise HTTPException(
-                status_code=400,
-                detail="webhook_url is required",
-            )
-
-        import httpx
-
-        try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.post(
-                    "https://api.sendblue.co/api/account/webhooks",
-                    headers={
-                        "sb-api-key-id": api_key_id,
-                        "sb-api-secret-key": api_secret_key,
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "receive": webhook_url,
-                    },
-                )
-            return {
-                "registered": resp.status_code < 300,
-                "status": resp.status_code,
-                "response": resp.json() if resp.status_code < 300 else resp.text[:200],
-            }
-        except Exception as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Failed to register webhook: {exc}",
-            )
-
-    @sendblue_router.post("/test")
-    async def sendblue_test(request: Request):
-        """Send a test message via SendBlue to verify the setup works."""
-        body = await request.json()
-        api_key_id = body.get("api_key_id", "")
-        api_secret_key = body.get("api_secret_key", "")
-        from_number = body.get("from_number", "")
-        to_number = body.get("to_number", "")
-        if not to_number:
-            raise HTTPException(
-                status_code=400,
-                detail="to_number is required",
-            )
-
-        import httpx
-
-        try:
-            payload: Dict[str, str] = {
-                "number": to_number,
-                "content": (
-                    "Hello from your OpenJarvis agent! "
-                    "Text this number anytime to search your "
-                    "personal data. Reply with any question to try it."
-                ),
-            }
-            if from_number:
-                payload["from_number"] = from_number
-
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.post(
-                    "https://api.sendblue.co/api/send-message",
-                    headers={
-                        "sb-api-key-id": api_key_id,
-                        "sb-api-secret-key": api_secret_key,
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                )
-            return {
-                "sent": resp.status_code < 300,
-                "status": resp.status_code,
-                "response": resp.json() if resp.status_code < 300 else resp.text[:200],
-            }
-        except Exception as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Failed to send test message: {exc}",
-            )
-
-    @sendblue_router.get("/health")
-    async def sendblue_health(request: Request):
-        """Check if the SendBlue channel bridge is wired and ready."""
-        sb = getattr(request.app.state, "sendblue_channel", None)
-        bridge = getattr(request.app.state, "channel_bridge", None)
-        has_bridge = bridge is not None and (
-            hasattr(bridge, "_channels") and "sendblue" in bridge._channels
-        )
-        return {
-            "channel_connected": sb is not None,
-            "bridge_wired": has_bridge,
-            "ready": sb is not None and has_bridge,
-        }
-
     return (
         agents_router,
         templates_router,
         global_router,
         tools_router,
-        sendblue_router,
     )

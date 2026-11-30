@@ -207,6 +207,7 @@ class TelemetryRecord:
     # `TOKEN_COUNTING_VERSION` from `server/savings.py`.
     token_counting_version: Optional[int] = None
     mining_session_id: Optional[str] = None
+    task_type: str = "chat"
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 

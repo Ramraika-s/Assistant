@@ -7,18 +7,12 @@ import os
 import pathlib
 import threading
 import time
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from openjarvis.server.analytics_routes import (
-    configure_analytics,
-    stop_analytics,
-)
-from openjarvis.server.analytics_routes import (
-    router as analytics_router,
-)
 from openjarvis.server.api_routes import include_all_routes
 from openjarvis.server.comparison import comparison_router
 from openjarvis.server.connectors_router import create_connectors_router
@@ -33,100 +27,109 @@ _MANAGED_SHUTDOWN_GRACE_SECONDS = 0.25
 _MANAGED_SHUTDOWN_DRAIN_SECONDS = 10.0
 
 
-def _restore_sendblue_bindings(app: FastAPI) -> None:
-    """Restore SendBlue channel bindings from the database on startup.
+def _run_one_time_migrations() -> None:
+    """Execute idempotent one-time local DB cleanups tracked in ``.assistant/.migrations.json``."""
+    import json
 
-    If a SendBlue binding was created via the Messaging tab and the server
-    restarts, this ensures the ChannelBridge + DeepResearchAgent are wired
-    up so incoming webhooks continue to work.
-    """
+    from openjarvis.core.paths import get_config_dir
+
+    state_dir = get_config_dir()
+    marker_path = state_dir / ".migrations.json"
+    done: dict = {}
+    if marker_path.is_file():
+        try:
+            done = json.loads(marker_path.read_text(encoding="utf-8"))
+        except Exception:
+            done = {}
+
+    changed = False
+
+    # Phase 3 migration: wipe stale/leaked chunks in knowledge.db once
+    if not done.get("wipe_stale_knowledge_v1"):
+        kb_path = state_dir / "knowledge.db"
+        if kb_path.is_file():
+            try:
+                import sqlite3
+
+                con = sqlite3.connect(str(kb_path))
+                con.execute("DELETE FROM knowledge_chunks")
+                con.commit()
+                con.close()
+                logger.info("One-time migration: cleared stale chunks in %s", kb_path)
+            except Exception as exc:
+                logger.debug("knowledge.db one-time wipe skipped: %s", exc)
+        done["wipe_stale_knowledge_v1"] = True
+        changed = True
+
+    if not done.get("purge_zero_energy_telemetry_v1"):
+        tdb = state_dir / "telemetry.db"
+        if tdb.is_file():
+            try:
+                conn = sqlite3.connect(str(tdb))
+                try:
+                    conn.execute("DELETE FROM telemetry WHERE energy_joules <= 0.0")
+                    conn.commit()
+                finally:
+                    conn.close()
+                logger.info("Purged legacy zero-energy rows from telemetry.db")
+            except Exception as exc:
+                logger.debug("telemetry.db one-time purge skipped: %s", exc)
+        done["purge_zero_energy_telemetry_v1"] = True
+        changed = True
+
+    if changed:
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            marker_path.write_text(json.dumps(done, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _restore_channel_bindings(app: FastAPI) -> None:
+    """Restore persisted channel bindings (e.g. Telegram) from agents.db on startup."""
+    manager = getattr(app.state, "agent_manager", None)
+    if manager is None:
+        return
     try:
-        mgr = getattr(app.state, "agent_manager", None)
-        if mgr is None:
-            return
-
-        # Check all agents for sendblue bindings
-        for agent in mgr.list_agents():
-            agent_id = agent.get("id", agent.get("agent_id", ""))
-            bindings = mgr.list_channel_bindings(agent_id)
-            for b in bindings:
-                if b.get("channel_type") != "sendblue":
-                    continue
-                config = b.get("config", {})
-                api_key_id = config.get("api_key_id", "")
-                api_secret_key = config.get("api_secret_key", "")
-                from_number = config.get("from_number", "")
-                if not api_key_id or not api_secret_key:
-                    continue
-
-                from openjarvis.channels.sendblue import SendBlueChannel
-
-                sb = SendBlueChannel(
-                    api_key_id=api_key_id,
-                    api_secret_key=api_secret_key,
-                    from_number=from_number,
+        agents = manager.list_agents()
+    except Exception:
+        return
+    for ag in agents:
+        ag_id = ag.get("id")
+        if not ag_id:
+            continue
+        try:
+            bindings = manager.list_channel_bindings(ag_id)
+        except Exception:
+            continue
+        for b in bindings:
+            if b.get("channel_type") != "telegram":
+                continue
+            cfg = b.get("config") or {}
+            token = str(cfg.get("bot_token") or "").strip()
+            allowed = str(cfg.get("allowed_chat_ids") or "").strip()
+            if not token or not allowed:
+                continue
+            try:
+                from openjarvis.channels.telegram import (
+                    TelegramChannel,
+                    TelegramUnifiedBridge,
                 )
-                sb.connect()
-                app.state.sendblue_channel = sb
 
-                # Create ChannelBridge if none exists
-                bridge = getattr(app.state, "channel_bridge", None)
-                if bridge and hasattr(bridge, "_channels"):
-                    bridge._channels["sendblue"] = sb
-                else:
-                    from openjarvis.server.channel_bridge import ChannelBridge
-                    from openjarvis.server.session_store import SessionStore
-
-                    session_store = SessionStore()
-                    engine = getattr(app.state, "engine", None)
-                    dr_agent = None
-                    if engine:
-                        from openjarvis.server.agent_manager_routes import (
-                            _build_deep_research_tools,
-                        )
-
-                        tools = _build_deep_research_tools(engine=engine, model="")
-                        if tools:
-                            from openjarvis.agents.deep_research import (
-                                DeepResearchAgent,
-                            )
-
-                            model_name = getattr(app.state, "model", "") or getattr(
-                                engine, "_model", ""
-                            )
-                            dr_agent = DeepResearchAgent(
-                                engine=engine,
-                                model=model_name,
-                                tools=tools,
-                                bus=getattr(app.state, "bus", None),
-                                capability_policy=getattr(
-                                    app.state, "capability_policy", None
-                                ),
-                                rate_limiter=getattr(app.state, "rate_limiter", None),
-                                agent_id=agent_id,
-                            )
-
-                    bus = getattr(app.state, "bus", None)
-                    if bus is None:
-                        from openjarvis.core.events import EventBus
-
-                        bus = EventBus()
-
-                    app.state.channel_bridge = ChannelBridge(
-                        channels={"sendblue": sb},
-                        session_store=session_store,
-                        bus=bus,
-                        agent_manager=mgr,
-                        deep_research_agent=dr_agent,
-                    )
-
-                logger.info(
-                    "Restored SendBlue channel binding: %s",
-                    from_number,
+                ch = TelegramChannel(
+                    bot_token=token,
+                    allowed_chat_ids=allowed,
+                    bus=getattr(app.state, "bus", None),
                 )
-                return  # Only need one SendBlue binding
-    except Exception as exc:
-        logger.debug("SendBlue binding restore skipped: %s", exc)
+                bridge = TelegramUnifiedBridge(app, ch)
+                ch.on_message(bridge.handle_incoming_sync)
+                ch.connect()
+                app.state.telegram_channel = ch
+                app.state.telegram_bridge = bridge
+                logger.info("Restored Telegram channel binding for agent %s", ag_id)
+                return
+            except Exception as exc:
+                logger.warning("Failed to restore Telegram binding: %s", exc)
 
 
 # No-cache headers applied to static file responses
@@ -247,10 +250,158 @@ def create_app(
         synchronize_runtime_cache=True,
     )
 
+    @asynccontextmanager
+    async def _lifespan(app_instance: FastAPI):
+        try:
+            from openjarvis.engine.llamacpp_launcher import check_ttm_gtt_headroom
+
+            check_ttm_gtt_headroom()
+        except Exception:
+            logger.debug("TTM GTT headroom check skipped", exc_info=True)
+        try:
+            _run_one_time_migrations()
+        except Exception:
+            logger.debug("One-time migrations skipped", exc_info=True)
+        try:
+            import asyncio
+
+            hub = getattr(app_instance.state, "event_hub", None)
+            if hub is not None:
+                hub.set_loop(asyncio.get_running_loop())
+        except Exception:
+            logger.debug("Event hub loop bind skipped", exc_info=True)
+        try:
+            _restore_channel_bindings(app_instance)
+        except Exception:
+            logger.debug("Channel binding restore skipped", exc_info=True)
+        yield
+        # Disconnect Telegram poller & release telegram.lock cleanly
+        tg_ch = getattr(app_instance.state, "telegram_channel", None)
+        if tg_ch is not None:
+            try:
+                tg_ch.disconnect()
+            except Exception:
+                logger.debug("Telegram channel shutdown failed", exc_info=True)
+            app_instance.state.telegram_channel = None
+            app_instance.state.telegram_bridge = None
+
+        conv_store_ref = getattr(app_instance.state, "conversation_store", None)
+        if conv_store_ref is not None:
+            try:
+                conv_store_ref.close()
+            except Exception:
+                pass
+        # Quiesce every producer before touching the shared MCP pool.
+        with app_instance.state._managed_worker_lock:
+            app_instance.state._managed_runtime_stopping = True
+            managed_workers = list(app_instance.state._managed_workers)
+
+        channel_bridge_ref = getattr(app_instance.state, "channel_bridge", None)
+        disconnect_channels = getattr(channel_bridge_ref, "disconnect", None)
+        if callable(disconnect_channels):
+            try:
+                disconnect_channels()
+            except Exception:
+                logger.debug("Channel bridge shutdown failed", exc_info=True)
+
+        def _join_workers(timeout: float) -> None:
+            deadline = time.monotonic() + timeout
+            for thread in managed_workers:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                thread.join(timeout=remaining)
+
+        scheduler = getattr(app_instance.state, "agent_scheduler", None)
+        scheduler_wait = None
+        scheduler_drained = True
+        if scheduler is not None:
+            try:
+                request_stop = getattr(scheduler, "request_stop", None)
+                wait_stopped = getattr(scheduler, "wait_stopped", None)
+                if callable(request_stop) and callable(wait_stopped):
+                    request_stop()
+                    scheduler_wait = wait_stopped
+                    scheduler_drained = bool(
+                        wait_stopped(timeout=_MANAGED_SHUTDOWN_GRACE_SECONDS)
+                    )
+                else:
+                    scheduler.stop()
+                    scheduler_drained = not bool(
+                        getattr(scheduler, "is_running", False)
+                    )
+            except Exception:
+                scheduler_drained = False
+                logger.debug("Agent scheduler shutdown failed", exc_info=True)
+
+        _join_workers(timeout=_MANAGED_SHUTDOWN_GRACE_SECONDS)
+        with app_instance.state._mcp_clients_lock:
+            mcp_clients_to_close = list(app_instance.state._mcp_clients)
+        for client in mcp_clients_to_close:
+            try:
+                client.close()
+            except Exception:
+                logger.debug("MCP client shutdown failed", exc_info=True)
+
+        if scheduler_wait is not None:
+            try:
+                scheduler_drained = bool(
+                    scheduler_wait(timeout=_MANAGED_SHUTDOWN_DRAIN_SECONDS)
+                )
+            except Exception:
+                scheduler_drained = False
+                logger.debug("Agent scheduler drain failed", exc_info=True)
+        _join_workers(timeout=_MANAGED_SHUTDOWN_DRAIN_SECONDS)
+        alive = [thread.name for thread in managed_workers if thread.is_alive()]
+        if alive:
+            logger.warning("Managed workers did not stop during shutdown: %s", alive)
+
+        owned_memory_backend = None
+        runtime_drained = scheduler_drained and not alive
+        if runtime_drained:
+            with app_instance.state._memory_backend_lock:
+                if app_instance.state._owns_memory_backend:
+                    owned_memory_backend = app_instance.state.memory_backend
+                    app_instance.state.memory_backend = None
+                    app_instance.state._owns_memory_backend = False
+        else:
+            logger.warning(
+                "Skipping memory backend cleanup because managed runtime "
+                "consumers did not stop"
+            )
+        close_memory = getattr(owned_memory_backend, "close", None)
+        if callable(close_memory):
+            try:
+                close_memory()
+            except Exception:
+                logger.debug("Memory backend shutdown failed", exc_info=True)
+
+        svc = getattr(app_instance.state, "memory_service", None)
+        if svc is not None:
+            try:
+                svc.stop()
+            except Exception:
+                pass
+
+        try:
+            from openjarvis.engine.llamacpp_launcher import get_llamacpp_launcher
+
+            get_llamacpp_launcher().stop()
+        except Exception:
+            logger.debug("llama.cpp launcher shutdown failed", exc_info=True)
+
+        try:
+            from openjarvis.engine.retrieval_daemons import stop_retrieval_daemons
+
+            stop_retrieval_daemons()
+        except Exception:
+            logger.debug("Retrieval daemons shutdown failed", exc_info=True)
+
     app = FastAPI(
         title="OpenJarvis API",
         description="OpenAI-compatible API server for OpenJarvis",
         version="0.1.0",
+        lifespan=_lifespan,
     )
 
     from fastapi.middleware.cors import CORSMiddleware
@@ -298,6 +449,41 @@ def create_app(
     app.state.memory_backend = memory_backend
     app.state._owns_memory_backend = bool(own_memory_backend)
     app.state.memory_service = memory_service
+    app.state.fact_store = None
+    app.state.unified_retriever = None
+    try:
+        from openjarvis.memory.store import LocalFactStore
+        from openjarvis.memory.unified_retriever import UnifiedRetriever
+        from openjarvis.server.api_routes import _read_retrieval_toml_overrides
+
+        app.state.fact_store = LocalFactStore()
+        retriever = UnifiedRetriever(
+            memory_store=memory_backend,
+            fact_store=app.state.fact_store,
+        )
+        overrides = _read_retrieval_toml_overrides()
+        if overrides:
+            retriever.apply_config(overrides)
+        app.state.unified_retriever = retriever
+    except Exception:
+        logger.debug("UnifiedRetriever init skipped", exc_info=True)
+
+    app.state.telegram_channel = None
+    app.state.telegram_bridge = None
+    try:
+        from openjarvis.server.conversation_routes import (
+            ConversationEventHub,
+            conversation_router,
+        )
+        from openjarvis.server.conversation_store import ConversationStore
+
+        app.state.conversation_store = ConversationStore()
+        app.state.event_hub = ConversationEventHub()
+        app.include_router(conversation_router)
+    except Exception:
+        logger.debug("Conversation store/router init skipped", exc_info=True)
+        app.state.conversation_store = None
+        app.state.event_hub = None
     app.state.speech_backend = speech_backend
     app.state.agent_manager = agent_manager
     app.state.agent_scheduler = agent_scheduler
@@ -320,110 +506,6 @@ def create_app(
     # AuthMiddleware never sees WS upgrade requests). Empty = auth disabled.
     app.state.api_key = api_key
 
-    @app.on_event("shutdown")
-    async def _shutdown_managed_runtime() -> None:
-        # Quiesce every producer before touching the shared MCP pool. Route
-        # workers are registered under this lock, so none can slip in after
-        # the snapshot. The scheduler has a two-phase stop because closing an
-        # MCP transport may be what releases an in-flight tick.
-        with app.state._managed_worker_lock:
-            app.state._managed_runtime_stopping = True
-            managed_workers = list(app.state._managed_workers)
-
-        # Stop external listener threads before draining ticks or closing the
-        # shared MCP pool. Channel callbacks are wired to that same pool by
-        # ``serve`` and otherwise could race teardown or survive app restart.
-        channel_bridge = getattr(app.state, "channel_bridge", None)
-        disconnect_channels = getattr(channel_bridge, "disconnect", None)
-        if callable(disconnect_channels):
-            try:
-                disconnect_channels()
-            except Exception:
-                logger.debug("Channel bridge shutdown failed", exc_info=True)
-
-        def _join_workers(timeout: float) -> None:
-            deadline = time.monotonic() + timeout
-            for thread in managed_workers:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                thread.join(timeout=remaining)
-
-        scheduler = getattr(app.state, "agent_scheduler", None)
-        scheduler_wait = None
-        scheduler_drained = True
-        if scheduler is not None:
-            try:
-                request_stop = getattr(scheduler, "request_stop", None)
-                wait_stopped = getattr(scheduler, "wait_stopped", None)
-                if callable(request_stop) and callable(wait_stopped):
-                    request_stop()
-                    scheduler_wait = wait_stopped
-                    scheduler_drained = bool(
-                        wait_stopped(timeout=_MANAGED_SHUTDOWN_GRACE_SECONDS)
-                    )
-                else:
-                    scheduler.stop()
-                    scheduler_drained = not bool(
-                        getattr(scheduler, "is_running", False)
-                    )
-            except Exception:
-                scheduler_drained = False
-                logger.debug("Agent scheduler shutdown failed", exc_info=True)
-
-        # Give normal work a brief chance to finish before cancellation.
-        _join_workers(timeout=_MANAGED_SHUTDOWN_GRACE_SECONDS)
-        with app.state._mcp_clients_lock:
-            mcp_clients_to_close = list(app.state._mcp_clients)
-        for client in mcp_clients_to_close:
-            try:
-                client.close()
-            except Exception:
-                logger.debug("MCP client shutdown failed", exc_info=True)
-
-        # Transport closure interrupts blocked MCP reads. Drain the workers a
-        # second time so shutdown does not return while they still own runtime
-        # state. Any stragglers can no longer issue transport requests because
-        # MCPClient marks itself closed before closing its transport.
-        if scheduler_wait is not None:
-            try:
-                scheduler_drained = bool(
-                    scheduler_wait(timeout=_MANAGED_SHUTDOWN_DRAIN_SECONDS)
-                )
-            except Exception:
-                scheduler_drained = False
-                logger.debug("Agent scheduler drain failed", exc_info=True)
-        _join_workers(timeout=_MANAGED_SHUTDOWN_DRAIN_SECONDS)
-        alive = [thread.name for thread in managed_workers if thread.is_alive()]
-        if alive:
-            logger.warning("Managed workers did not stop during shutdown: %s", alive)
-
-        # A backend created by ``serve`` or lazily by a managed route belongs
-        # to this app process. Close it only after every tracked consumer has
-        # been drained; injected/borrowed backends remain the caller's concern.
-        owned_memory_backend = None
-        runtime_drained = scheduler_drained and not alive
-        if runtime_drained:
-            with app.state._memory_backend_lock:
-                if app.state._owns_memory_backend:
-                    owned_memory_backend = app.state.memory_backend
-                    app.state.memory_backend = None
-                    app.state._owns_memory_backend = False
-        else:
-            # A live worker may itself hold _memory_backend_lock while opening
-            # the backend. Respect the bounded shutdown deadline: do not wait
-            # on that lock or mutate ownership until every consumer is gone.
-            logger.warning(
-                "Skipping memory backend cleanup because managed runtime "
-                "consumers did not stop"
-            )
-        close_memory = getattr(owned_memory_backend, "close", None)
-        if callable(close_memory):
-            try:
-                close_memory()
-            except Exception:
-                logger.debug("Memory backend shutdown failed", exc_info=True)
-
     # Wire up trace store if traces are enabled.
     #
     # We deliberately do NOT subscribe the trace store to the bus. The chat
@@ -445,37 +527,6 @@ def create_app(
     except Exception:
         pass  # traces are optional; don't block server startup
 
-    # Wire up external analytics if enabled (PostHog) — never block startup.
-    # Note: we do NOT fire app_opened here. The frontend owns that event
-    # because "server started" (this code path) is not the same as "user
-    # opened the app" — the server can run headless via cron, daemons,
-    # or test suites.
-    app.state.analytics_client = None
-    app.state.analytics_bridge = None
-    try:
-        from openjarvis.core.config import load_config
-
-        _cfg = config if config is not None else load_config()
-        configure_analytics(app, _cfg)
-    except Exception as _exc:
-        logger.debug("Analytics init skipped: %s", _exc)
-
-    @app.on_event("shutdown")
-    async def _shutdown_analytics() -> None:
-        stop_analytics(app)
-
-    # Stop the background memory service cleanly when the server shuts down.
-    if memory_service is not None:
-
-        @app.on_event("shutdown")
-        async def _shutdown_memory_service() -> None:
-            svc = getattr(app.state, "memory_service", None)
-            if svc is not None:
-                try:
-                    svc.stop()
-                except Exception:
-                    pass
-
     app.include_router(router)
     app.include_router(dashboard_router)
     app.include_router(comparison_router)
@@ -483,20 +534,13 @@ def create_app(
     app.include_router(create_digest_router())
     app.include_router(upload_router)
     app.include_router(research_router)
-    app.include_router(analytics_router)
     from openjarvis.server.assistant_routes import router as assistant_router
 
     app.include_router(assistant_router)
-
-    @app.on_event("shutdown")
-    async def _shutdown_llamacpp() -> None:
-        from openjarvis.engine.llamacpp_launcher import get_llamacpp_launcher
-
-        get_llamacpp_launcher().stop()
     include_all_routes(app)
 
-    # Restore SendBlue channel bindings from database on startup
-    _restore_sendblue_bindings(app)
+    # Restore persisted channel bindings from database on startup
+    _restore_channel_bindings(app)
 
     # Add security headers middleware
     try:
@@ -534,7 +578,9 @@ def create_app(
     if allowed_hosts is not None:
         _hosts = [h.strip() for h in allowed_hosts if h.strip() and h.strip() != "*"]
     elif _env_hosts:
-        _hosts = [h.strip() for h in _env_hosts.split(",") if h.strip() and h.strip() != "*"]
+        _hosts = [
+            h.strip() for h in _env_hosts.split(",") if h.strip() and h.strip() != "*"
+        ]
     else:
         _hosts = ["127.0.0.1", "localhost", "[::1]"]
     if not _hosts:

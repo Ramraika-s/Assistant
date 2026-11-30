@@ -183,43 +183,6 @@ export const SOURCE_CATALOG: ConnectorMeta[] = [
     ],
   },
   {
-    connector_id: 'slack',
-    display_name: 'Slack',
-    auth_type: 'oauth',
-    category: 'communication',
-    icon: 'Hash',
-    color: 'text-purple-400',
-    description: 'Read messages from every channel, private channel, DM, and group DM you have access to',
-    unitLabel: 'messages',
-    steps: [
-      {
-        label: 'Go to api.slack.com/apps and click "Create New App" → choose "From scratch". Name it "OpenJarvis" and pick your workspace',
-        url: 'https://api.slack.com/apps',
-        urlLabel: 'Open Slack Apps',
-      },
-      {
-        label: 'In the left sidebar, click "OAuth & Permissions". Scroll down to "User Token Scopes" (NOT "Bot Token Scopes"). Click "Add an OAuth Scope" and add EACH of these scopes one by one:',
-      },
-      {
-        label: 'channels:history • channels:read • groups:history • groups:read • im:history • im:read • mpim:history • mpim:read • users:read',
-      },
-      {
-        label: 'In the left sidebar, click "Install App" → click "Install to Workspace" → click "Allow". After installing, copy the "User OAuth Token" that appears (starts with xoxp-, NOT xoxb-)',
-      },
-      {
-        label: 'Paste the user token below. Sync indexes every channel, private channel, DM, and group DM you have access to — no need to invite anything to channels',
-      },
-      {
-        label: '(Optional) Set the app icon: in the left sidebar click "Basic Information" → scroll to "Display Information" → upload the OpenJarvis logo',
-        url: 'https://github.com/open-jarvis/OpenJarvis/blob/main/assets/openjarvis-slack-icon.jpg',
-        urlLabel: 'Download icon',
-      },
-    ],
-    inputFields: [
-      { name: 'token', placeholder: 'xoxp-...', type: 'password' },
-    ],
-  },
-  {
     connector_id: 'notion',
     display_name: 'Notion',
     auth_type: 'oauth',

@@ -1,9 +1,14 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { Send, Square, Paperclip, Search } from 'lucide-react';
+import { Send, Square, Search, Brain, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore, generateId } from '../../lib/store';
 import { streamChat, streamResearch } from '../../lib/sse';
-import { fetchSavings } from '../../lib/api';
+import {
+  fetchSavings,
+  appendServerMessage,
+  extractConversationFacts,
+  snoozeConversationExtraction,
+} from '../../lib/api';
 import { listConnectors, getSyncStatus } from '../../lib/connectors-api';
 import { serializeToolCallArguments } from '../../lib/tool-call';
 import {
@@ -15,6 +20,7 @@ import { MicButton } from './MicButton';
 import { useSpeech } from '../../hooks/useSpeech';
 import type {
   ChatMessage,
+  ContextProvenance,
   MessageTelemetry,
   ResearchSearchTrace,
   ResearchSource,
@@ -87,6 +93,7 @@ export function InputArea() {
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const activeId = useAppStore((s) => s.activeId);
+  const conversations = useAppStore((s) => s.conversations);
   const selectedModel = useAppStore((s) => s.selectedModel);
   const streamState = useAppStore((s) => s.streamState);
   const messages = useAppStore((s) => s.messages);
@@ -96,6 +103,7 @@ export function InputArea() {
   const createConversation = useAppStore((s) => s.createConversation);
   const addMessage = useAppStore((s) => s.addMessage);
   const updateLastAssistant = useAppStore((s) => s.updateLastAssistant);
+  const setConversationMemoryEnabled = useAppStore((s) => s.setConversationMemoryEnabled);
   const setStreamState = useAppStore((s) => s.setStreamState);
   const resetStream = useAppStore((s) => s.resetStream);
   const modelLoading = useAppStore((s) => s.modelLoading);
@@ -103,6 +111,62 @@ export function InputArea() {
   const setDeepResearch = useAppStore((s) => s.setDeepResearch);
   const corpusSync = useResearchCorpusSync(deepResearch);
   const isCurrentChatStreaming = streamState.isStreaming && streamState.conversationId === activeId;
+  const activeConversation = conversations.find((c) => c.id === activeId);
+  const models = useAppStore((s) => s.models);
+  const syncConversationsFromServer = useAppStore((s) => s.syncConversationsFromServer);
+  const [draftMemoryEnabled, setDraftMemoryEnabled] = useState(true);
+  const [extractModel, setExtractModel] = useState('');
+  const [extracting, setExtracting] = useState(false);
+  const [snoozedLocal, setSnoozedLocal] = useState<string | null>(null);
+  const memoryEnabled = activeConversation ? (activeConversation.memoryEnabled ?? true) : draftMemoryEnabled;
+
+  // Count user turns since lastPromptedMsgId (or lastExtractedMsgId)
+  const unpromptedTurns = (() => {
+    if (!activeConversation) return 0;
+    const marker = activeConversation.lastPromptedMsgId || activeConversation.lastExtractedMsgId;
+    const msgs = messages;
+    const startIdx = marker ? msgs.findIndex((m) => m.id === marker) + 1 : 0;
+    const slice = startIdx > 0 ? msgs.slice(startIdx) : msgs;
+    return slice.filter((m) => m.role === 'user').length;
+  })();
+  const elapsedSincePromptMs = activeConversation?.lastPromptedAt
+    ? Date.now() - activeConversation.lastPromptedAt * 1000
+    : 0;
+  const isTelegramThread = activeConversation?.source === 'telegram';
+  const showTimedExtractionBar =
+    !!activeId &&
+    !isTelegramThread &&
+    snoozedLocal !== activeId &&
+    unpromptedTurns >= 5 &&
+    elapsedSincePromptMs >= 5 * 60 * 1000;
+
+  const handleExtractNow = async () => {
+    if (!activeId || extracting) return;
+    setExtracting(true);
+    try {
+      const res = await extractConversationFacts(activeId, extractModel || selectedModel || undefined);
+      toast.success(
+        `Extracted facts (+${res.added} added, ${res.updated} updated from ${res.extracted_turns} turns)`,
+      );
+      setSnoozedLocal(activeId);
+      syncConversationsFromServer().catch(() => {});
+    } catch (err: any) {
+      toast.error(err?.message || 'Fact extraction failed');
+    } finally {
+      setExtracting(false);
+    }
+  };
+
+  const handleSnoozeExtraction = async () => {
+    if (!activeId) return;
+    setSnoozedLocal(activeId);
+    try {
+      await snoozeConversationExtraction(activeId);
+      syncConversationsFromServer().catch(() => {});
+    } catch {
+      // ignore
+    }
+  };
 
   const {
     state: speechState,
@@ -227,6 +291,7 @@ export function InputArea() {
     let complexity: { score: number; tier: string; suggested_max_tokens: number } | undefined;
     let audioMeta: { url: string } | undefined;
     let routedEngine: string | undefined;
+    let contextProvenance: ContextProvenance | undefined;
     const toolCalls: ToolCallInfo[] = [];
     const researchTraces: ResearchSearchTrace[] = [];
     const researchSourcesByRef = new Map<number, ResearchSource>();
@@ -380,7 +445,15 @@ export function InputArea() {
         }
       } else {
       for await (const sseEvent of streamChat(
-        { model: selectedModel, messages: apiMessages, stream: true, temperature, max_tokens: maxTokens },
+        {
+          model: selectedModel,
+          messages: apiMessages,
+          stream: true,
+          temperature,
+          max_tokens: maxTokens,
+          memory_enabled: memoryEnabled,
+          conversation_id: convId,
+        },
         controller.signal,
       )) {
         const eventName = sseEvent.event;
@@ -436,6 +509,7 @@ export function InputArea() {
             const delta = data.choices?.[0]?.delta;
             if (data.usage) usage = data.usage;
             if (data.complexity) complexity = data.complexity;
+            if (data.openjarvis_context) contextProvenance = data.openjarvis_context;
             audioMeta = audioFromCompletionChunk(data) ?? audioMeta;
             routedEngine = engineFromCompletionChunk(data) ?? routedEngine;
             if (delta?.reasoning_content) {
@@ -543,7 +617,19 @@ export function InputArea() {
         researchTraces.length > 0 ? researchTraces : undefined,
         researchSourcesByRef.size > 0 ? flushSources() : undefined,
         accumulatedReasoning || undefined,
+        contextProvenance,
       );
+      if (accumulatedContent.trim()) {
+        appendServerMessage(convId, {
+          role: 'assistant',
+          content: accumulatedContent,
+          model_id: selectedModel,
+          context: contextProvenance,
+          tok_per_sec: telemetry.tokens_per_sec,
+          latency_ms: totalMs,
+          mirror_to_telegram: true,
+        }).catch(() => {});
+      }
       if (timerRef.current) {
         clearInterval(timerRef.current);
         timerRef.current = null;
@@ -589,6 +675,58 @@ export function InputArea() {
 
   return (
     <div className="px-4 pb-4 pt-2" style={{ maxWidth: 'var(--chat-max-width)', margin: '0 auto', width: '100%' }}>
+      {showTimedExtractionBar && (
+        <div
+          className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
+          style={{
+            background: 'var(--color-surface)',
+            border: '1px solid var(--color-border)',
+          }}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Sparkles size={13} style={{ color: 'var(--color-accent-purple)' }} />
+            <span style={{ color: 'var(--color-text-secondary)' }}>
+              {unpromptedTurns} new turns — extract durable facts to memory?
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <select
+              value={extractModel || selectedModel}
+              onChange={(e) => setExtractModel(e.target.value)}
+              className="text-[11px] px-2 py-1 rounded-md outline-none"
+              style={{
+                background: 'var(--color-bg)',
+                border: '1px solid var(--color-border)',
+                color: 'var(--color-text)',
+              }}
+            >
+              {models.map((m) => (
+                <option key={m.id} value={m.id}>{m.id}</option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={handleExtractNow}
+              disabled={extracting}
+              className="px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer disabled:opacity-50"
+              style={{ background: 'var(--color-accent-purple)', color: 'var(--color-on-accent)' }}
+            >
+              {extracting ? 'Extracting...' : 'Extract Now'}
+            </button>
+            <button
+              type="button"
+              onClick={handleSnoozeExtraction}
+              className="px-2 py-1 rounded-md text-[11px] cursor-pointer"
+              style={{
+                background: 'var(--color-bg-tertiary)',
+                color: 'var(--color-text-secondary)',
+              }}
+            >
+              Later
+            </button>
+          </div>
+        </div>
+      )}
       <div className="mb-2 flex flex-col gap-1">
         <div className="flex items-center gap-2">
           <button
@@ -607,6 +745,46 @@ export function InputArea() {
             <Search size={12} />
             Deep Research
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !memoryEnabled;
+              if (activeId) {
+                setConversationMemoryEnabled(activeId, next);
+              } else {
+                setDraftMemoryEnabled(next);
+              }
+            }}
+            disabled={streamState.isStreaming}
+            aria-pressed={memoryEnabled}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs transition-colors cursor-pointer disabled:cursor-default disabled:opacity-50"
+            style={{
+              background: memoryEnabled ? 'var(--color-accent-purple-subtle)' : 'transparent',
+              border: `1px solid ${memoryEnabled ? 'var(--color-accent-purple)' : 'var(--color-border)'}`,
+              color: memoryEnabled ? 'var(--color-accent-purple)' : 'var(--color-text-tertiary)',
+            }}
+            title={memoryEnabled ? 'Memory & Knowledge retrieval: ON' : 'Memory & Knowledge retrieval: OFF'}
+          >
+            <Brain size={12} />
+            Memory {memoryEnabled ? 'ON' : 'OFF'}
+          </button>
+          {isTelegramThread && activeId && (
+            <button
+              type="button"
+              onClick={handleExtractNow}
+              disabled={extracting || streamState.isStreaming}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs transition-colors cursor-pointer disabled:opacity-50"
+              style={{
+                background: 'transparent',
+                border: '1px solid var(--color-border)',
+                color: 'var(--color-text-secondary)',
+              }}
+              title="Extract durable facts from this Telegram thread"
+            >
+              <Sparkles size={12} />
+              {extracting ? 'Extracting...' : 'Extract Facts'}
+            </button>
+          )}
         </div>
         {deepResearch && corpusSync.syncing && corpusSync.itemsSynced > 0 && (
           <div

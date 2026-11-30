@@ -46,6 +46,7 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
         timeout: float = 600.0,
     ) -> None:
         import os
+
         from openjarvis.core.env_loader import load_repo_dotenv
 
         load_repo_dotenv()
@@ -260,6 +261,7 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": True,
+            "stream_options": {"include_usage": True},
             **kwargs,
         }
         if "tools" in payload and "tool_choice" not in payload:
@@ -270,12 +272,14 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
             # rich streaming never stalls the event loop and honours ``timeout``.
             client = self._get_async_client()
             async with client.stream("POST", url, json=payload) as resp:
-                # Some local GGUF templates return 400 when OpenAI tool
-                # schemas are passed; retry once without tools (mirroring
-                # ``generate()``).
-                if resp.status_code == 400 and "tools" in payload:
+                # Some local GGUF servers return 400 when OpenAI tool schemas
+                # or stream_options are passed; retry once without them.
+                if resp.status_code == 400 and (
+                    "tools" in payload or "stream_options" in payload
+                ):
                     await resp.aread()
                     retry_payload = dict(payload)
+                    retry_payload.pop("stream_options", None)
                     retry_payload.pop("tools", None)
                     retry_payload.pop("tool_choice", None)
                     async with client.stream("POST", url, json=retry_payload) as retry_resp:

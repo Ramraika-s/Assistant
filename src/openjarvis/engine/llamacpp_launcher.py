@@ -9,13 +9,15 @@ before stopping it to free GPU VRAM.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import subprocess
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 from openjarvis.core.env_loader import find_repo_root, load_repo_dotenv
 
@@ -55,6 +57,120 @@ def resolve_context_tokens(preset: str) -> int:
     return CONTEXT_PRESETS[key]
 
 
+_TTM_PAGES_LIMIT_PATH = Path("/sys/module/ttm/parameters/pages_limit")
+_MIN_RECOMMENDED_GTT_PAGES = 5_500_000  # ~21 GiB (target 24 GiB via grubby)
+
+
+def check_ttm_gtt_headroom(
+    path: Path = _TTM_PAGES_LIMIT_PATH,
+) -> Optional[int]:
+    """Warn on Linux if AMD GTT headroom is still at default (~15.3 GiB)."""
+    if not path.is_file():
+        return None
+    try:
+        pages = int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    if pages < _MIN_RECOMMENDED_GTT_PAGES:
+        gib = (pages * 4096) / (1024**3)
+        logger.warning(
+            "TTM GTT pages_limit is %d (~%.1f GiB, default ~15.3 GiB). "
+            "Consider bumping GTT headroom (e.g. 24 GiB via grubby) for large contexts "
+            "alongside local retrieval models.",
+            pages,
+            gib,
+        )
+    return pages
+
+
+class LlamaStreamGate:
+    """Asyncio-safe coordinator for :8080 streams, reloads, and local extraction.
+
+    - Multiple chat streams can be tracked concurrently; a pending context reload
+      waits asynchronously for active chat streams to finish draining before
+      restarting :8080 (never blocking the FastAPI event loop).
+    - Queued background extraction waits asynchronously until no chat stream or
+      context reload is active, then holds a non-chat turn on :8080.
+    """
+
+    def __init__(self) -> None:
+        self._active_streams: int = 0
+        self._reloading: bool = False
+        self._extraction_running: bool = False
+        self._state_lock = threading.Lock()
+        self._cond: Optional[asyncio.Condition] = None
+        self._cond_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_cond(self) -> asyncio.Condition:
+        loop = asyncio.get_running_loop()
+        if self._cond is None or self._cond_loop is not loop:
+            self._cond = asyncio.Condition()
+            self._cond_loop = loop
+        return self._cond
+
+    @property
+    def reloading(self) -> bool:
+        with self._state_lock:
+            return self._reloading
+
+    @property
+    def active_streams(self) -> int:
+        with self._state_lock:
+            return self._active_streams
+
+    @asynccontextmanager
+    async def chat_stream(self) -> AsyncIterator[None]:
+        cond = self._get_cond()
+        async with cond:
+            while self._reloading:
+                await cond.wait()
+            with self._state_lock:
+                self._active_streams += 1
+        try:
+            yield
+        finally:
+            async with cond:
+                with self._state_lock:
+                    self._active_streams = max(0, self._active_streams - 1)
+                cond.notify_all()
+
+    @asynccontextmanager
+    async def context_reload(self) -> AsyncIterator[None]:
+        cond = self._get_cond()
+        async with cond:
+            while self._reloading:
+                await cond.wait()
+            with self._state_lock:
+                self._reloading = True
+            while self._active_streams > 0 or self._extraction_running:
+                await cond.wait()
+        try:
+            yield
+        finally:
+            async with cond:
+                with self._state_lock:
+                    self._reloading = False
+                cond.notify_all()
+
+    @asynccontextmanager
+    async def background_extraction(self) -> AsyncIterator[None]:
+        cond = self._get_cond()
+        async with cond:
+            while (
+                self._active_streams > 0 or self._reloading or self._extraction_running
+            ):
+                await cond.wait()
+            with self._state_lock:
+                self._extraction_running = True
+        try:
+            yield
+        finally:
+            async with cond:
+                with self._state_lock:
+                    self._extraction_running = False
+                cond.notify_all()
+
+
 class LlamaCppLauncher:
     """Lazy, warm-idle-reaping process manager for ``llama.cpp/build/bin/llama-server``."""
 
@@ -74,7 +190,11 @@ class LlamaCppLauncher:
         self._binary = (
             Path(binary_path)
             if binary_path
-            else (self._root / env_bin if env_bin else self._root / "llama.cpp/build/bin/llama-server")
+            else (
+                self._root / env_bin
+                if env_bin
+                else self._root / "llama.cpp/build/bin/llama-server"
+            )
         ).resolve()
         env_models = os.environ.get("LLAMA_MODELS_DIR", "").strip()
         self._models_dir = (
@@ -89,9 +209,13 @@ class LlamaCppLauncher:
             else os.environ.get("LLAMA_IDLE_TIMEOUT_SECONDS", "600")
         )
         self._api_key = (
-            api_key if api_key is not None else os.environ.get("LLAMA_API_KEY", "").strip()
+            api_key
+            if api_key is not None
+            else os.environ.get("LLAMA_API_KEY", "").strip()
         )
-        self._context_preset = os.environ.get("LLAMA_CONTEXT_PRESET", "medium").strip().lower()
+        self._context_preset = (
+            os.environ.get("LLAMA_CONTEXT_PRESET", "medium").strip().lower()
+        )
         if self._context_preset not in CONTEXT_PRESETS:
             self._context_preset = "medium"
 
@@ -102,6 +226,15 @@ class LlamaCppLauncher:
         self._last_used: float = 0.0
         self._reaper_stop = threading.Event()
         self._reaper_thread: Optional[threading.Thread] = None
+        self._stream_gate = LlamaStreamGate()
+
+    @property
+    def stream_gate(self) -> LlamaStreamGate:
+        return self._stream_gate
+
+    @property
+    def port(self) -> int:
+        return self._port
 
     @property
     def host_url(self) -> str:
@@ -115,21 +248,44 @@ class LlamaCppLauncher:
     def context_preset(self) -> str:
         return self._context_preset
 
+    def _is_retrieval_model(self, model_name: str) -> bool:
+        """Return True if *model_name* refers to a file under ``models/retrieval/``."""
+        norm = str(model_name).replace("\\", "/").strip()
+        if "retrieval/" in norm or norm.startswith("retrieval"):
+            return True
+        retrieval_dir = (self._models_dir / "retrieval").resolve()
+        clean = Path(norm).name
+        if not clean.endswith(".gguf"):
+            clean = f"{clean}.gguf"
+        if retrieval_dir.is_dir() and (retrieval_dir / clean).is_file():
+            # Only treat as retrieval-only if it does NOT also exist directly in models/
+            if not (self._models_dir / clean).is_file():
+                return True
+        return False
+
     def list_local_models(self) -> List[str]:
-        """Return sorted ``.gguf`` filenames available under ``models/``."""
+        """Return sorted chat ``.gguf`` filenames under ``models/`` (no retrieval)."""
         if not self._models_dir.is_dir():
             return []
-        return sorted(p.name for p in self._models_dir.glob("*.gguf") if p.is_file())
+        return sorted(
+            p.name
+            for p in self._models_dir.glob("*.gguf")
+            if p.is_file() and p.parent.resolve() == self._models_dir
+        )
 
     def has_local_model(self, model_name: str) -> bool:
-        """Return True if *model_name* resolves to an existing ``.gguf`` under ``models/``."""
-        if not model_name:
+        """Return True if *model_name* resolves to a chat ``.gguf`` in ``models/``."""
+        if not model_name or self._is_retrieval_model(model_name):
             return False
         clean = Path(model_name).name
         if not clean.endswith(".gguf"):
             clean = f"{clean}.gguf"
         candidate = (self._models_dir / clean).resolve()
-        return candidate.is_relative_to(self._models_dir) and candidate.is_file()
+        return (
+            candidate.parent == self._models_dir
+            and candidate.is_relative_to(self._models_dir)
+            and candidate.is_file()
+        )
 
     def is_reachable(self) -> bool:
         """Return True if a ``llama-server`` is already healthy at ``host_url``."""
@@ -185,6 +341,8 @@ class LlamaCppLauncher:
             "127.0.0.1",
             "--port",
             str(self._port),
+            "--cors-origins",
+            "localhost",
         ]
         if self._api_key:
             cmd.extend(["--api-key", self._api_key])
@@ -203,7 +361,28 @@ class LlamaCppLauncher:
             model = self._active_model
         if running and model:
             self.ensure_running(model, context_preset=norm)
-        return {"preset": norm, "context_tokens": ctx_tokens, "restarted": bool(running and model)}
+        return {
+            "preset": norm,
+            "context_tokens": ctx_tokens,
+            "restarted": bool(running and model),
+        }
+
+    async def async_set_context_preset(self, preset: str) -> Dict[str, Any]:
+        """Gracefully drain active :8080 streams, then apply context preset."""
+        ctx_tokens = resolve_context_tokens(preset)
+        norm = preset.strip().lower().replace("-", "_").replace(" ", "_")
+        async with self._stream_gate.context_reload():
+            with self._lock:
+                self._context_preset = norm
+                running = self._proc is not None and self._proc.poll() is None
+                model = self._active_model
+            if running and model:
+                await asyncio.to_thread(self.ensure_running, model, context_preset=norm)
+        return {
+            "preset": norm,
+            "context_tokens": ctx_tokens,
+            "restarted": bool(running and model),
+        }
 
     def touch(self) -> None:
         """Reset the 10-minute warm-idle timer on local inference activity."""
@@ -217,7 +396,13 @@ class LlamaCppLauncher:
         context_preset: Optional[str] = None,
     ) -> str:
         """Lazily start or switch ``llama-server`` to *model_name* and return its base URL."""
-        preset = (context_preset or self._context_preset).strip().lower().replace("-", "_").replace(" ", "_")
+        preset = (
+            (context_preset or self._context_preset)
+            .strip()
+            .lower()
+            .replace("-", "_")
+            .replace(" ", "_")
+        )
         ctx_size = resolve_context_tokens(preset)
         model_path = self.resolve_model_path(model_name)
 
@@ -273,7 +458,9 @@ class LlamaCppLauncher:
         self._wait_until_ready(proc)
         return self.host_url
 
-    def _wait_until_ready(self, proc: subprocess.Popen[bytes], timeout: float = 30.0) -> None:
+    def _wait_until_ready(
+        self, proc: subprocess.Popen[bytes], timeout: float = 30.0
+    ) -> None:
         """Poll ``llama-server`` ``/health`` until ready (200) or process exits."""
         import urllib.error
         import urllib.request
@@ -350,6 +537,8 @@ class LlamaCppLauncher:
             idle_sec = round(time.monotonic() - self._last_used, 1) if running else 0.0
             return {
                 "running": running,
+                "reloading": self._stream_gate.reloading,
+                "port": self._port,
                 "host": self.host_url,
                 "active_model": self._active_model if running else None,
                 "context_preset": self._context_preset,
@@ -429,7 +618,9 @@ def bootstrap_default_llamacpp(
 __all__ = [
     "CONTEXT_PRESETS",
     "LlamaCppLauncher",
+    "LlamaStreamGate",
     "bootstrap_default_llamacpp",
+    "check_ttm_gtt_headroom",
     "get_llamacpp_launcher",
     "resolve_context_tokens",
 ]

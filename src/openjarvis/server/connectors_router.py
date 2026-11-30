@@ -429,12 +429,27 @@ def create_connectors_router():
     # Endpoints
     # ------------------------------------------------------------------
 
+    _MACOS_ONLY_CONNECTORS = frozenset(
+        {
+            "apple_calendar",
+            "apple_contacts",
+            "apple_health",
+            "apple_music",
+            "apple_notes",
+            "imessage",
+        }
+    )
+
     @router.get("")
     async def list_connectors():
         """List all registered connectors with their connection status."""
+        import sys
+
         _ensure_connectors_registered()
         results = []
         for key in sorted(ConnectorRegistry.keys()):
+            if sys.platform != "darwin" and key in _MACOS_ONLY_CONNECTORS:
+                continue
             try:
                 instance = _get_or_create(key)
                 results.append(_connector_summary(key, instance))
@@ -522,12 +537,28 @@ def create_connectors_router():
             auth_type = getattr(instance, "auth_type", "unknown")
 
             if auth_type == "filesystem":
-                # Filesystem connectors accept a vault / directory path.
-                if req.path:
-                    instance._vault_path = req.path
+                # Filesystem connectors (obsidian, whatsapp) validate & persist path.
+                if not req.path or not req.path.strip():
+                    raise HTTPException(
+                        status_code=400, detail="A directory path is required"
+                    )
+                if hasattr(instance, "connect_path"):
+                    instance.connect_path(req.path)
+                else:
                     from pathlib import Path
 
-                    instance._connected = Path(req.path).is_dir()
+                    resolved = Path(req.path).expanduser().resolve()
+                    if not resolved.is_dir():
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Directory does not exist: {resolved}",
+                        )
+                    instance._vault_path = str(resolved)
+                    instance._connected = True
+
+            elif connector_id == "hackernews":
+                if hasattr(instance, "connect"):
+                    instance.connect()
 
             elif auth_type == "oauth":
                 # A pasted ``client_id:client_secret`` pair is NOT a completed
@@ -751,7 +782,11 @@ def create_connectors_router():
     _OAUTH_MAX_PENDING = 256
 
     def _prune_oauth_states(now: float) -> None:
-        expired = [k for k, v in _oauth_pending.items() if now - v["created_at"] > _OAUTH_STATE_TTL]
+        expired = [
+            k
+            for k, v in _oauth_pending.items()
+            if now - v["created_at"] > _OAUTH_STATE_TTL
+        ]
         for k in expired:
             _oauth_pending.pop(k, None)
 
@@ -793,12 +828,16 @@ def create_connectors_router():
 
         state = generate_oauth_state()
         use_pkce = provider.name in ("google", "spotify")
-        code_verifier, code_challenge = generate_pkce_pair() if use_pkce else (None, None)
+        code_verifier, code_challenge = (
+            generate_pkce_pair() if use_pkce else (None, None)
+        )
         now = _time.monotonic()
         with _oauth_state_lock:
             _prune_oauth_states(now)
             if len(_oauth_pending) >= _OAUTH_MAX_PENDING:
-                oldest = min(_oauth_pending, key=lambda k: _oauth_pending[k]["created_at"])
+                oldest = min(
+                    _oauth_pending, key=lambda k: _oauth_pending[k]["created_at"]
+                )
                 _oauth_pending.pop(oldest, None)
             _oauth_pending[state] = {
                 "connector_id": connector_id,
@@ -904,7 +943,11 @@ def create_connectors_router():
             )
             access_token = require_access_token(tokens)
         except Exception:
-            logger.warning("OAuth token exchange failed for connector %s", connector_id, exc_info=True)
+            logger.warning(
+                "OAuth token exchange failed for connector %s",
+                connector_id,
+                exc_info=True,
+            )
             return HTMLResponse(
                 content=(
                     "<html><body>"
@@ -1065,11 +1108,61 @@ def create_connectors_router():
             "state": effective_state,
             "items_synced": items_synced,
             "items_total": items_total,
+            "processed_chunks": items_synced,
+            "total_chunks": items_total,
             "new_items_synced": new_items_synced,
             "last_sync": last_sync_str,
             "oldest_item_date": oldest_item_date,
             "error": effective_error,
         }
+
+    @router.post("/{connector_id}/sync/cancel")
+    async def cancel_sync(connector_id: str):
+        """Cancel an in-flight background sync for *connector_id*."""
+        with _sync_lock:
+            cancel_event = _sync_cancel_events.get(connector_id)
+            sync_thread = _sync_threads.get(connector_id)
+            if (
+                cancel_event is not None
+                and sync_thread is not None
+                and sync_thread.is_alive()
+            ):
+                cancel_event.set()
+                _sync_state[connector_id] = {
+                    **_sync_state.get(connector_id, {}),
+                    "state": "stopping",
+                }
+                return {"connector_id": connector_id, "status": "cancelling"}
+        return {"connector_id": connector_id, "status": "idle"}
+
+    @router.post("/reindex-all")
+    async def reindex_all_connectors():
+        """Clear checkpoints and re-sync every connected data source."""
+        import sys
+
+        _ensure_connectors_registered()
+        started: list[str] = []
+        for key in sorted(ConnectorRegistry.keys()):
+            if sys.platform != "darwin" and key in _MACOS_ONLY_CONNECTORS:
+                continue
+            try:
+                inst = _get_or_create(key)
+                if not inst.is_connected():
+                    continue
+                from openjarvis.connectors.pipeline import IngestionPipeline
+                from openjarvis.connectors.store import KnowledgeStore
+                from openjarvis.connectors.sync_engine import SyncEngine
+
+                with KnowledgeStore() as store:
+                    with SyncEngine(pipeline=IngestionPipeline(store=store)) as engine:
+                        engine.reset_checkpoint(key)
+                    store.delete_by_sources(set(_knowledge_sources(key, inst)))
+                st = _start_sync(key, inst)
+                if st in ("started", "already_syncing"):
+                    started.append(key)
+            except Exception as exc:
+                logger.warning("Re-index skipped for %s: %s", key, exc)
+        return {"status": "started", "connectors": started}
 
     return router
 

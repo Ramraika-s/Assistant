@@ -1,10 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
-  Palette,
-  Globe,
-  Cpu,
-  Database,
-  Info,
   Check,
   Sun,
   Moon,
@@ -12,11 +7,9 @@ import {
   Download,
   Upload,
   Trash2,
-  Mic,
-  Key,
-  Search,
   Brain,
-  RefreshCw,
+  Lock,
+  Loader2,
 } from 'lucide-react';
 import { useAppStore, type ThemeMode } from '../lib/store';
 import { deviceTimeZone, listTimeZones, resolveTimeZone, utcOffsetLabel } from '../lib/timezone';
@@ -25,79 +18,170 @@ import {
   fetchSpeechHealth,
   fetchTtsHealth,
   getMemoryStats,
-  getInferenceSource,
-  setInferenceSource,
-  getCloudKeyStatus,
-  saveCloudKey,
+  getMemoryConfig,
+  updateMemoryConfig,
+  fetchCloudStatus,
+  saveServerCloudKey,
+  deleteServerCloudKey,
+  fetchAssistantModels,
+  fetchAssistantSettings,
+  patchAssistantSettings,
+  setLocalContextPreset,
   fetchToolCredentialStatus,
   saveToolCredentials,
   deleteToolCredential,
-  isTauri,
-  type InferenceSource,
   type MemoryStats,
+  type MemoryConfig,
+  type CloudKeyDetail,
+  type CloudProviderSummary,
+  type AssistantSettingsInfo,
 } from '../lib/api';
-import { isAutoUpdateDisabled, setAutoUpdateDisabled } from '../components/Desktop/UpdateChecker';
 
 const CLOUD_KEY_STATUS_CHANGED = 'openjarvis-cloud-key-status-changed';
 
-function OllamaModelList() {
-  const [models, setModels] = useState<Array<{ name: string; size: number }>>([]);
-  useEffect(() => {
-    fetch('http://localhost:11434/api/tags')
-      .then(r => r.json())
-      .then(data => setModels((data.models || []).map((m: any) => ({ name: m.name, size: m.size }))))
-      .catch(() => setModels([]));
-  }, []);
-  if (models.length === 0) return <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>No models loaded</span>;
+const CLOUD_KEY_ROWS: Array<{ keyName: string; label: string; description: string; placeholder: string }> = [
+  { keyName: 'NIM_API_KEY', label: 'NVIDIA NIM (Fallback Key)', description: 'Optional fallback key if a model is not in NIM_MODEL_KEYS', placeholder: 'nvapi-...' },
+  { keyName: 'OPENAI_API_KEY', label: 'OpenAI', description: 'GPT models', placeholder: 'sk-...' },
+  { keyName: 'ANTHROPIC_API_KEY', label: 'Anthropic', description: 'Claude models', placeholder: 'sk-ant-...' },
+  { keyName: 'GEMINI_API_KEY', label: 'Google Gemini', description: 'Gemini models', placeholder: 'AIza...' },
+  { keyName: 'OPENROUTER_API_KEY', label: 'OpenRouter', description: 'Multi-provider routing', placeholder: 'sk-or-...' },
+  { keyName: 'ATLASCLOUD_API_KEY', label: 'Atlas Cloud', description: 'Models routed through Atlas Cloud', placeholder: 'Atlas Cloud API key' },
+  { keyName: 'DEEPSEEK_API_KEY', label: 'DeepSeek', description: 'DeepSeek API models', placeholder: 'sk-...' },
+  { keyName: 'MINIMAX_API_KEY', label: 'MiniMax', description: 'MiniMax models', placeholder: 'MiniMax API key' },
+];
+
+function CloudKeyRow({
+  keyName,
+  label,
+  description,
+  placeholder,
+  detail,
+  onChanged,
+}: {
+  keyName: string;
+  label: string;
+  description: string;
+  placeholder: string;
+  detail?: CloudKeyDetail;
+  onChanged: () => void;
+}) {
+  const [value, setValue] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState('');
+
+  const isLocked = !!detail?.locked;
+  const isSet = !!detail?.set;
+
+  const handleSave = async () => {
+    const next = value.trim();
+    if (!next || isLocked) return;
+    setSaving(true);
+    setError('');
+    try {
+      await saveServerCloudKey(keyName, next);
+      setValue('');
+      setSaved(true);
+      onChanged();
+      window.dispatchEvent(new Event(CLOUD_KEY_STATUS_CHANGED));
+      setTimeout(() => setSaved(false), 2000);
+    } catch (e: any) {
+      setError(e?.message || 'Failed to save key');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (isLocked) return;
+    setSaving(true);
+    setError('');
+    try {
+      await deleteServerCloudKey(keyName);
+      setValue('');
+      setSaved(true);
+      onChanged();
+      window.dispatchEvent(new Event(CLOUD_KEY_STATUS_CHANGED));
+      setTimeout(() => setSaved(false), 2000);
+    } catch (e: any) {
+      setError(e?.message || 'Failed to remove key');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
-    <div className="flex flex-wrap gap-1">
-      {models.map(m => (
-        <span key={m.name} className="flex items-center gap-1 px-2 py-0.5 rounded text-[10px]"
-          style={{ background: 'var(--color-bg-tertiary)', color: 'var(--color-text)' }}>
-          <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--color-success)', display: 'inline-block' }} />
-          {m.name} ({(m.size / 1e9).toFixed(1)} GB)
-        </span>
-      ))}
-    </div>
+    <SettingRow label={label} description={description}>
+      <div className="flex flex-col items-end gap-1">
+        {isLocked ? (
+          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px]"
+            style={{
+              background: 'rgba(245, 158, 11, 0.12)',
+              border: '1px solid rgba(245, 158, 11, 0.35)',
+              color: 'var(--color-warning)',
+            }}
+          >
+            <Lock size={11} />
+            <span>Managed in .env &mdash; edit .env directly</span>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2">
+            <input
+              type="password"
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter' && value.trim()) void handleSave(); }}
+              onBlur={() => { if (value.trim()) void handleSave(); }}
+              placeholder={isSet ? 'Saved in .assistant/cloud-keys.env' : placeholder}
+              disabled={saving}
+              className="w-52 px-2.5 py-1 rounded text-xs"
+              style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }}
+            />
+            {isSet && (
+              <button
+                type="button"
+                onClick={() => void handleDelete()}
+                disabled={saving}
+                className="px-2 py-1 rounded text-[10px] cursor-pointer"
+                style={{ color: 'var(--color-error)', border: '1px solid var(--color-error)' }}
+              >
+                Remove
+              </button>
+            )}
+            {saved && <span className="text-[10px]" style={{ color: 'var(--color-success)' }}>Saved</span>}
+          </div>
+        )}
+        {error && <span className="text-[10px]" style={{ color: 'var(--color-error)' }}>{error}</span>}
+      </div>
+    </SettingRow>
   );
 }
 
-function ApiKeyInput({
+function ToolApiKeyInput({
   keyName,
   placeholder,
   toolName,
 }: {
   keyName: string;
   placeholder: string;
-  toolName?: string;
+  toolName: string;
 }) {
   const [value, setValue] = useState('');
   const [saved, setSaved] = useState(false);
   const [hasKey, setHasKey] = useState(false);
   const [error, setError] = useState('');
-  const desktopKeyStorage = isTauri();
-  const serverToolStorage = !desktopKeyStorage && !!toolName;
-  const canManage = desktopKeyStorage || serverToolStorage;
 
   const refresh = useCallback(async () => {
-    if (!canManage) {
-      setHasKey(false);
-      return;
-    }
     try {
-      const status = desktopKeyStorage
-        ? await getCloudKeyStatus()
-        : await fetchToolCredentialStatus(toolName!);
+      const status = await fetchToolCredentialStatus(toolName);
       setHasKey(!!status[keyName]);
     } catch {
       setHasKey(false);
     }
-  }, [canManage, desktopKeyStorage, keyName, toolName]);
+  }, [keyName, toolName]);
 
   useEffect(() => {
     void refresh();
-    window.addEventListener(CLOUD_KEY_STATUS_CHANGED, refresh);
-    return () => window.removeEventListener(CLOUD_KEY_STATUS_CHANGED, refresh);
   }, [refresh]);
 
   const save = async (v: string) => {
@@ -105,17 +189,10 @@ function ApiKeyInput({
     if (!next) return;
     setError('');
     try {
-      if (desktopKeyStorage) {
-        await saveCloudKey(keyName, next);
-      } else if (toolName) {
-        await saveToolCredentials(toolName, { [keyName]: next });
-      } else {
-        return;
-      }
+      await saveToolCredentials(toolName, { [keyName]: next });
       setValue('');
       setHasKey(true);
       setSaved(true);
-      window.dispatchEvent(new Event(CLOUD_KEY_STATUS_CHANGED));
       setTimeout(() => setSaved(false), 2000);
     } catch (e: any) {
       setError(e?.message || 'Failed to save API key');
@@ -125,17 +202,10 @@ function ApiKeyInput({
   const remove = async () => {
     setError('');
     try {
-      if (desktopKeyStorage) {
-        await saveCloudKey(keyName, '');
-      } else if (toolName) {
-        await deleteToolCredential(toolName, keyName);
-      } else {
-        return;
-      }
+      await deleteToolCredential(toolName, keyName);
       setValue('');
       setHasKey(false);
       setSaved(true);
-      window.dispatchEvent(new Event(CLOUD_KEY_STATUS_CHANGED));
       setTimeout(() => setSaved(false), 2000);
     } catch (e: any) {
       setError(e?.message || 'Failed to remove API key');
@@ -147,14 +217,15 @@ function ApiKeyInput({
       <input
         type="password"
         value={value}
-        onChange={e => setValue(e.target.value)}
+        onChange={(e) => setValue(e.target.value)}
         onBlur={() => { if (value.trim()) void save(value); }}
-        placeholder={hasKey ? (desktopKeyStorage ? 'Saved in secure storage' : 'Saved by local server') : placeholder}
-        disabled={!canManage}
+        placeholder={hasKey ? 'Saved by local server' : placeholder}
         className="w-48 px-2 py-1 rounded text-xs"
-        style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }} />
+        style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }}
+      />
       {hasKey && (
         <button
+          type="button"
           onClick={() => void remove()}
           className="px-2 py-1 rounded text-[10px] cursor-pointer"
           style={{ color: 'var(--color-error)', border: '1px solid var(--color-error)' }}
@@ -165,40 +236,6 @@ function ApiKeyInput({
       {saved && <span className="text-[10px]" style={{ color: 'var(--color-success)' }}>Saved</span>}
       {error && <span className="text-[10px]" style={{ color: 'var(--color-error)' }}>{error}</span>}
     </div>
-  );
-}
-
-function CloudProviderStatus({ label, keyName }: { label: string; keyName: string }) {
-  const [hasKey, setHasKey] = useState(false);
-  const desktopKeyStorage = isTauri();
-
-  const refresh = useCallback(async () => {
-    if (!desktopKeyStorage) {
-      setHasKey(false);
-      return;
-    }
-    try {
-      const status = await getCloudKeyStatus();
-      setHasKey(!!status[keyName]);
-    } catch {
-      setHasKey(false);
-    }
-  }, [desktopKeyStorage, keyName]);
-
-  useEffect(() => {
-    void refresh();
-    window.addEventListener(CLOUD_KEY_STATUS_CHANGED, refresh);
-    return () => window.removeEventListener(CLOUD_KEY_STATUS_CHANGED, refresh);
-  }, [refresh]);
-
-  return (
-    <span className="flex items-center gap-1 text-xs" style={{ color: 'var(--color-text-secondary)' }}>
-      <span style={{
-        width: 6, height: 6, borderRadius: '50%', display: 'inline-block',
-        background: hasKey ? 'var(--color-success)' : 'var(--color-text-tertiary)',
-      }} />
-      {label}
-    </span>
   );
 }
 
@@ -218,14 +255,14 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 
 function SettingRow({ label, description, children }: { label: string; description?: string; children: React.ReactNode }) {
   return (
-    <div className="flex items-center justify-between py-3" style={{ borderBottom: '1px solid var(--color-border-subtle)' }}>
+    <div className="flex items-center justify-between gap-4 py-3" style={{ borderBottom: '1px solid var(--color-border-subtle)' }}>
       <div className="min-w-0">
         <div className="text-sm" style={{ color: 'var(--color-text)' }}>{label}</div>
         {description && (
           <div className="text-xs mt-0.5 break-words" style={{ color: 'var(--color-text-tertiary)' }}>{description}</div>
         )}
       </div>
-      <div>{children}</div>
+      <div className="shrink-0">{children}</div>
     </div>
   );
 }
@@ -292,86 +329,71 @@ export function SettingsPage() {
   const updateSettings = useAppStore((s) => s.updateSettings);
   const conversations = useAppStore((s) => s.conversations);
   const serverInfo = useAppStore((s) => s.serverInfo);
+
   const [healthy, setHealthy] = useState<boolean | null>(null);
   const [speechBackendAvailable, setSpeechBackendAvailable] = useState<boolean | null>(null);
   const [ttsBackend, setTtsBackend] = useState<{ available: boolean; backend?: string; voice_id?: string } | null>(null);
   const [saved, setSaved] = useState(false);
 
-  const [autoUpdateEnabled, setAutoUpdateEnabled] = useState(() => !isAutoUpdateDisabled());
-  const [updateCheckState, setUpdateCheckState] = useState<'idle' | 'checking' | 'available' | 'latest'>('idle');
+  // Local llama.cpp + assistant runtime state
+  const [localInfo, setLocalInfo] = useState<{
+    port: number;
+    models: string[];
+    active_model: string | null;
+    running: boolean;
+    reloading: boolean;
+    context_preset: string;
+    context_tokens: number;
+    idle_timeout_seconds: number;
+  } | null>(null);
+  const [allCloudModels, setAllCloudModels] = useState<string[]>([]);
+  const [contextReloading, setContextReloading] = useState(false);
+  const [assistantSettings, setAssistantSettings] = useState<AssistantSettingsInfo | null>(null);
 
-  const handleAutoUpdateToggle = useCallback((enabled: boolean) => {
-    setAutoUpdateEnabled(enabled);
-    setAutoUpdateDisabled(!enabled);
-  }, []);
+  // Cloud provider & key provenance state
+  const [cloudKeyDetails, setCloudKeyDetails] = useState<Record<string, CloudKeyDetail>>({});
+  const [cloudProviders, setCloudProviders] = useState<Record<string, CloudProviderSummary>>({});
 
-  const handleCheckNow = useCallback(async () => {
-    if (!(window as any).__TAURI_INTERNALS__) return;
-    setUpdateCheckState('checking');
-    try {
-      const { check } = await import('@tauri-apps/plugin-updater');
-      const update = await check();
-      setUpdateCheckState(update ? 'available' : 'latest');
-      setTimeout(() => setUpdateCheckState('idle'), 4000);
-    } catch {
-      setUpdateCheckState('idle');
-    }
-  }, []);
-
+  // Memory status & live server config
   const [memoryStatus, setMemoryStatus] = useState<MemoryStatus>({ kind: 'loading' });
+  const [memCfg, setMemCfg] = useState<MemoryConfig | null>(null);
   const memoryRequestId = useRef(0);
-  const [memoryEnabled, setMemoryEnabled] = useState(() => {
-    try { return localStorage.getItem('openjarvis-memory-enabled') !== 'false'; } catch { return true; }
-  });
-  const [memoryBackend, setMemoryBackend] = useState(() => {
-    try { return localStorage.getItem('openjarvis-memory-backend') || 'sqlite'; } catch { return 'sqlite'; }
-  });
-  const [memoryTopK, setMemoryTopK] = useState(() => {
-    try { return parseInt(localStorage.getItem('openjarvis-memory-top-k') || '5'); } catch { return 5; }
-  });
-  const [memoryMinScore, setMemoryMinScore] = useState(() => {
-    try { return parseFloat(localStorage.getItem('openjarvis-memory-min-score') || '0.1'); } catch { return 0.1; }
-  });
-  const [memoryMaxTokens, setMemoryMaxTokens] = useState(() => {
-    try { return parseInt(localStorage.getItem('openjarvis-memory-max-tokens') || '2048'); } catch { return 2048; }
-  });
 
-  const [srcKind, setSrcKind] = useState<InferenceSource['kind']>('ollama');
-  const [customHost, setCustomHost] = useState('http://localhost:1234/v1');
-  const [customModel, setCustomModel] = useState('');
-  const [customEngine, setCustomEngine] = useState('lmstudio');
-  const [customKey, setCustomKey] = useState('');
-  const [srcMsg, setSrcMsg] = useState('');
-
-  useEffect(() => {
-    getInferenceSource().then((s) => {
-      setSrcKind(s.kind);
-      if (s.host) setCustomHost(s.host);
-      if (s.model) setCustomModel(s.model);
-      if (s.engine) setCustomEngine(s.engine);
-    }).catch(() => {});
+  const showSaved = useCallback(() => {
+    setSaved(true);
+    setTimeout(() => setSaved(false), 1500);
   }, []);
 
-  const saveSource = useCallback(async () => {
-    try {
-      if (srcKind === 'custom') {
-        await setInferenceSource({ kind: 'custom', host: customHost, model: customModel, engine: customEngine, apiKey: customKey || undefined });
-      } else {
-        await setInferenceSource({ kind: 'ollama' });
-      }
-      setSrcMsg('Saved — restart the app to apply.');
-    } catch (e: any) {
-      setSrcMsg(e?.message ?? 'Failed to save.');
+  const refreshCloudAndModels = useCallback(async () => {
+    const [modelsRes, cloudRes, settingsRes] = await Promise.allSettled([
+      fetchAssistantModels(),
+      fetchCloudStatus(),
+      fetchAssistantSettings(),
+    ]);
+    if (modelsRes.status === 'fulfilled' && modelsRes.value) {
+      setLocalInfo(modelsRes.value.local || null);
+      setAllCloudModels(modelsRes.value.cloud?.models || []);
     }
-  }, [srcKind, customHost, customModel, customEngine, customKey]);
+    if (cloudRes.status === 'fulfilled' && cloudRes.value) {
+      setCloudKeyDetails(cloudRes.value.key_details || {});
+      setCloudProviders(cloudRes.value.providers || {});
+    }
+    if (settingsRes.status === 'fulfilled' && settingsRes.value) {
+      setAssistantSettings(settingsRes.value);
+    }
+  }, []);
 
   const refreshMemoryStatus = useCallback(async () => {
     const requestId = ++memoryRequestId.current;
     setMemoryStatus({ kind: 'loading' });
     try {
-      const stats = await getMemoryStats();
+      const [stats, cfg] = await Promise.all([
+        getMemoryStats(),
+        getMemoryConfig().catch(() => null),
+      ]);
       if (requestId === memoryRequestId.current) {
         setMemoryStatus({ kind: 'ready', stats });
+        if (cfg) setMemCfg(cfg);
       }
     } catch (error) {
       if (requestId === memoryRequestId.current) {
@@ -380,18 +402,25 @@ export function SettingsPage() {
           message: error instanceof Error ? error.message : String(error),
         });
       }
+      getMemoryConfig().then((cfg) => {
+        if (requestId === memoryRequestId.current) setMemCfg(cfg);
+      }).catch(() => {});
     }
   }, []);
 
   useEffect(() => {
     void refreshMemoryStatus();
-    const onFocus = () => { void refreshMemoryStatus(); };
+    void refreshCloudAndModels();
+    const onFocus = () => {
+      void refreshMemoryStatus();
+      void refreshCloudAndModels();
+    };
     window.addEventListener('focus', onFocus);
     return () => {
       window.removeEventListener('focus', onFocus);
       ++memoryRequestId.current;
     };
-  }, [refreshMemoryStatus, settings.apiUrl]);
+  }, [refreshMemoryStatus, refreshCloudAndModels, settings.apiUrl]);
 
   useEffect(() => {
     checkHealth().then(setHealthy);
@@ -403,9 +432,37 @@ export function SettingsPage() {
       .catch(() => setTtsBackend({ available: false }));
   }, []);
 
-  const showSaved = () => {
-    setSaved(true);
-    setTimeout(() => setSaved(false), 1500);
+  const handleContextPresetChange = async (preset: string) => {
+    setContextReloading(true);
+    try {
+      await setLocalContextPreset('llamacpp', preset);
+      await refreshCloudAndModels();
+      showSaved();
+    } finally {
+      setContextReloading(false);
+    }
+  };
+
+  const handleTelegramDefaultModel = async (model: string) => {
+    try {
+      const updated = await patchAssistantSettings({ telegram_default_model: model });
+      setAssistantSettings(updated);
+      showSaved();
+    } catch {
+      // handled gracefully
+    }
+  };
+
+  const patchMemory = async (patch: Partial<MemoryConfig>) => {
+    if (!memCfg) return;
+    setMemCfg({ ...memCfg, ...patch });
+    try {
+      const updated = await updateMemoryConfig(patch);
+      setMemCfg(updated);
+      showSaved();
+    } catch {
+      // revert on next refresh
+    }
   };
 
   const handleExport = () => {
@@ -455,6 +512,11 @@ export function SettingsPage() {
     showSaved();
   };
 
+  const selectableTelegramModels = useMemo(() => {
+    const local = localInfo?.models || [];
+    return [...local, ...allCloudModels];
+  }, [localInfo, allCloudModels]);
+
   return (
     <div className="flex-1 overflow-y-auto px-6 py-10">
       <div className="max-w-2xl mx-auto">
@@ -473,14 +535,14 @@ export function SettingsPage() {
             )}
           </div>
           <p className="text-sm mt-2 max-w-2xl" style={{ color: 'var(--color-text-secondary)' }}>
-            App preferences — appearance, model defaults, keyboard shortcuts, and data management.
+            Local llama.cpp runtime, cloud API keys, retrieval parameters, and interface preferences.
           </p>
         </header>
 
         <div className="flex flex-col gap-4">
           {/* Appearance */}
           <Section title="Appearance">
-            <SettingRow label="Theme" description="Choose how OpenJarvis looks">
+            <SettingRow label="Theme" description="Choose how Assistant looks">
               <div className="flex gap-1 p-0.5 rounded-lg" style={{ background: 'var(--color-bg-secondary)' }}>
                 {themeOptions.map((opt) => {
                   const isActive = settings.theme === opt.value;
@@ -585,136 +647,57 @@ export function SettingsPage() {
             </SettingRow>
           </Section>
 
-          {/* Inference source */}
-          <Section title="Inference source">
-            <SettingRow label="Source" description="Where the app runs models. Applies after restart.">
-              <select
-                value={srcKind}
-                onChange={(e) => { setSrcKind(e.target.value as InferenceSource['kind']); setSrcMsg(''); }}
-                className="text-sm px-3 py-1.5 rounded-lg outline-none w-56"
-                style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-text)', border: '1px solid var(--color-border)' }}
-              >
-                <option value="ollama">Bundled Ollama (default)</option>
-                <option value="custom">Custom OpenAI-compatible server</option>
-              </select>
-            </SettingRow>
-            {srcKind === 'custom' && (
-              <>
-                <SettingRow label="Server URL" description="e.g. LM Studio: http://localhost:1234/v1">
-                  <input type="text" value={customHost} onChange={(e) => { setCustomHost(e.target.value); setSrcMsg(''); }} placeholder="http://localhost:1234/v1"
-                    className="text-sm px-3 py-1.5 rounded-lg outline-none w-56"
-                    style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-text)', border: '1px solid var(--color-border)' }} />
-                </SettingRow>
-                <SettingRow label="Model" description="Model id served by your endpoint">
-                  <input type="text" value={customModel} onChange={(e) => { setCustomModel(e.target.value); setSrcMsg(''); }} placeholder="qwen2.5-7b-instruct"
-                    className="text-sm px-3 py-1.5 rounded-lg outline-none w-56"
-                    style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-text)', border: '1px solid var(--color-border)' }} />
-                </SettingRow>
-                <SettingRow label="Server type" description="OpenAI-compatible engine">
-                  <select value={customEngine} onChange={(e) => { setCustomEngine(e.target.value); setSrcMsg(''); }}
-                    className="text-sm px-3 py-1.5 rounded-lg outline-none w-56"
-                    style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-text)', border: '1px solid var(--color-border)' }}>
-                    <option value="lmstudio">LM Studio</option>
-                    <option value="vllm">vLLM</option>
-                    <option value="sglang">SGLang</option>
-                    <option value="llamacpp">llama.cpp</option>
-                    <option value="mlx">MLX</option>
-                  </select>
-                </SettingRow>
-                <SettingRow label="API key (optional)" description="Only if your server requires one">
-                  <input type="password" value={customKey} onChange={(e) => { setCustomKey(e.target.value); setSrcMsg(''); }} placeholder="leave blank if none"
-                    className="text-sm px-3 py-1.5 rounded-lg outline-none w-56"
-                    style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-text)', border: '1px solid var(--color-border)' }} />
-                </SettingRow>
-              </>
-            )}
-            <SettingRow label="" description={srcMsg}>
-              <button onClick={saveSource}
-                className="text-sm px-3 py-1.5 rounded-lg outline-none cursor-pointer"
-                style={{ background: 'var(--color-accent, var(--color-bg-tertiary))', color: 'var(--color-text)', border: '1px solid var(--color-border)' }}>
-                Save inference source
-              </button>
-            </SettingRow>
-          </Section>
-
-          {/* Models */}
-          <Section title="Models">
-            <SettingRow label="Local models (Ollama)" description="Models available for local inference">
-              <OllamaModelList />
-            </SettingRow>
-            <div className="text-xs mt-2 px-1" style={{ color: 'var(--color-text-tertiary)' }}>
-              Run <code className="px-1 py-0.5 rounded text-[11px]" style={{ background: 'var(--color-bg-tertiary)' }}>ollama pull &lt;model-name&gt;</code> in your terminal to add more models
-            </div>
-            <SettingRow label="Cloud providers" description="Green dot means API key is configured">
-              <div className="flex flex-wrap gap-3">
-                <CloudProviderStatus label="OpenAI" keyName="OPENAI_API_KEY" />
-                <CloudProviderStatus label="Anthropic" keyName="ANTHROPIC_API_KEY" />
-                <CloudProviderStatus label="Google" keyName="GEMINI_API_KEY" />
-                <CloudProviderStatus label="OpenRouter" keyName="OPENROUTER_API_KEY" />
-                <CloudProviderStatus label="Atlas Cloud" keyName="ATLASCLOUD_API_KEY" />
+          {/* Local llama.cpp Runtime */}
+          <Section title="Local llama.cpp">
+            <SettingRow
+              label="Chat server"
+              description={localInfo
+                ? `127.0.0.1:${localInfo.port} · Idle reap ${localInfo.idle_timeout_seconds}s`
+                : 'Managed lazy llama-server'}
+            >
+              <div className="flex items-center gap-2 text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+                {(contextReloading || localInfo?.reloading) ? (
+                  <>
+                    <Loader2 size={12} className="animate-spin" style={{ color: 'var(--color-accent)' }} />
+                    <span>Reloading...</span>
+                  </>
+                ) : (
+                  <>
+                    <span
+                      className="w-2 h-2 rounded-full"
+                      style={{ background: localInfo?.running ? 'var(--color-success)' : 'var(--color-text-tertiary)' }}
+                    />
+                    <span>{localInfo?.running ? (localInfo.active_model || 'Running') : 'Idle'}</span>
+                  </>
+                )}
               </div>
             </SettingRow>
-          </Section>
-
-          {/* API Keys */}
-          <Section title="API Keys">
-            <SettingRow label="OpenAI" description="GPT-4, GPT-3.5, etc.">
-              <ApiKeyInput keyName="OPENAI_API_KEY" placeholder="sk-..." />
+            <SettingRow label="Local GGUF models" description="Chat models in ./models/ (excludes ./models/retrieval/)">
+              <div className="flex flex-wrap justify-end gap-1 max-w-xs">
+                {localInfo && localInfo.models.length > 0 ? (
+                  localInfo.models.map((m) => (
+                    <span
+                      key={m}
+                      className="px-2 py-0.5 rounded text-[10px] font-mono"
+                      style={{ background: 'var(--color-bg-tertiary)', color: 'var(--color-text)' }}
+                    >
+                      {m}
+                    </span>
+                  ))
+                ) : (
+                  <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>No .gguf models found</span>
+                )}
+              </div>
             </SettingRow>
-            <SettingRow label="Anthropic" description="Claude models">
-              <ApiKeyInput keyName="ANTHROPIC_API_KEY" placeholder="sk-ant-..." />
-            </SettingRow>
-            <SettingRow label="Google" description="Gemini models">
-              <ApiKeyInput keyName="GEMINI_API_KEY" placeholder="AI..." />
-            </SettingRow>
-            <SettingRow label="OpenRouter" description="Multi-provider routing">
-              <ApiKeyInput keyName="OPENROUTER_API_KEY" placeholder="sk-or-..." />
-            </SettingRow>
-            <SettingRow label="Atlas Cloud" description="Models routed through Atlas Cloud">
-              <ApiKeyInput keyName="ATLASCLOUD_API_KEY" placeholder="Atlas Cloud API key" />
-            </SettingRow>
-          </Section>
-
-          {/* Tools */}
-          <Section title="Tools">
-            <SettingRow label="Web Search" description="Tavily key for web search tool">
-              <ApiKeyInput keyName="TAVILY_API_KEY" placeholder="tvly-..." toolName="web_search" />
-            </SettingRow>
-          </Section>
-
-          {/* Memory */}
-          <Section title="Memory">
-            <MemoryStatusRow status={memoryStatus} onRetry={() => { void refreshMemoryStatus(); }} />
-            <SettingRow label="Use memory context" description="Automatically inject relevant memories into conversations">
-              <button
-                onClick={() => {
-                  const next = !memoryEnabled;
-                  setMemoryEnabled(next);
-                  try { localStorage.setItem('openjarvis-memory-enabled', String(next)); } catch {}
-                  showSaved();
-                }}
-                className="relative w-11 h-6 rounded-full transition-colors cursor-pointer"
-                style={{
-                  background: memoryEnabled ? 'var(--color-accent)' : 'var(--color-bg-tertiary)',
-                }}
-              >
-                <span
-                  className="absolute top-0.5 left-0.5 w-5 h-5 rounded-full transition-transform bg-white"
-                  style={{
-                    transform: memoryEnabled ? 'translateX(20px)' : 'translateX(0)',
-                    boxShadow: '0 1px 3px rgba(0,0,0,0.2)',
-                  }}
-                />
-              </button>
-            </SettingRow>
-            <SettingRow label="Memory backend" description="Which retrieval engine to use">
+            <SettingRow
+              label="Context window preset"
+              description="Reloads :8080 gracefully after active chat streams drain"
+            >
               <select
-                value={memoryBackend}
-                onChange={(e) => {
-                  setMemoryBackend(e.target.value);
-                  try { localStorage.setItem('openjarvis-memory-backend', e.target.value); } catch {}
-                  showSaved();
-                }}
+                aria-label="Context window preset"
+                value={localInfo?.context_preset || 'medium'}
+                disabled={contextReloading || !!localInfo?.reloading}
+                onChange={(e) => { void handleContextPresetChange(e.target.value); }}
                 className="text-sm px-3 py-1.5 rounded-lg outline-none cursor-pointer"
                 style={{
                   background: 'var(--color-bg-secondary)',
@@ -722,60 +705,207 @@ export function SettingsPage() {
                   border: '1px solid var(--color-border)',
                 }}
               >
-                <option value="sqlite">sqlite</option>
-                <option value="faiss">faiss</option>
-                <option value="bm25">bm25</option>
-                <option value="colbert">colbert</option>
-                <option value="hybrid">hybrid</option>
+                <option value="low">4K (low)</option>
+                <option value="medium">8K (medium)</option>
+                <option value="high">16K (high)</option>
+                <option value="extra_high">32K (extra high)</option>
               </select>
             </SettingRow>
-            <SettingRow label="Results to inject" description={`${memoryTopK}`}>
-              <input
-                type="range"
-                min="1"
-                max="20"
-                step="1"
-                value={memoryTopK}
-                onChange={(e) => {
-                  const v = parseInt(e.target.value);
-                  setMemoryTopK(v);
-                  try { localStorage.setItem('openjarvis-memory-top-k', String(v)); } catch {}
-                  showSaved();
+            <SettingRow
+              label="Pinned default model for Telegram"
+              description="Default model for new Telegram conversations"
+            >
+              <select
+                aria-label="Pinned default model for Telegram"
+                value={assistantSettings?.telegram_default_model || ''}
+                onChange={(e) => { void handleTelegramDefaultModel(e.target.value); }}
+                className="text-sm px-3 py-1.5 rounded-lg outline-none cursor-pointer max-w-[14rem]"
+                style={{
+                  background: 'var(--color-bg-secondary)',
+                  color: 'var(--color-text)',
+                  border: '1px solid var(--color-border)',
                 }}
-                className="w-32 cursor-pointer accent-[var(--color-accent)]"
-              />
+              >
+                <option value="">Active server default</option>
+                {selectableTelegramModels.map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
             </SettingRow>
-            <SettingRow label="Min relevance score" description={`${memoryMinScore}`}>
+          </Section>
+
+          {/* Cloud Providers & API Keys */}
+          <Section title="Cloud Providers & API Keys">
+            <SettingRow label="Provider status" description="Green dot means API key is configured">
+              <div className="flex flex-wrap justify-end gap-3 max-w-sm">
+                {Object.entries(cloudProviders).map(([id, info]) => (
+                  <span key={id} className="flex items-center gap-1 text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+                    <span style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: '50%',
+                      display: 'inline-block',
+                      background: info.connected ? 'var(--color-success)' : 'var(--color-text-tertiary)',
+                    }} />
+                    {info.label}
+                  </span>
+                ))}
+              </div>
+            </SettingRow>
+            {cloudProviders.nim && cloudProviders.nim.models.length > 0 && (
+              <SettingRow
+                label="NVIDIA NIM models"
+                description="Configured via NIM_MODEL_KEYS in .env"
+              >
+                <div className="flex flex-wrap justify-end gap-1 max-w-xs">
+                  {cloudProviders.nim.models.map((m) => (
+                    <span
+                      key={m}
+                      className="px-2 py-0.5 rounded text-[10px] font-mono"
+                      style={{ background: 'var(--color-bg-tertiary)', color: 'var(--color-text)' }}
+                    >
+                      {m}
+                    </span>
+                  ))}
+                </div>
+              </SettingRow>
+            )}
+            {CLOUD_KEY_ROWS.map((row) => (
+              <CloudKeyRow
+                key={row.keyName}
+                keyName={row.keyName}
+                label={row.label}
+                description={row.description}
+                placeholder={row.placeholder}
+                detail={cloudKeyDetails[row.keyName]}
+                onChanged={() => { void refreshCloudAndModels(); }}
+              />
+            ))}
+          </Section>
+
+          {/* Tools */}
+          <Section title="Tools">
+            <SettingRow label="Web Search" description="Tavily key for web search tool">
+              <ToolApiKeyInput keyName="TAVILY_API_KEY" placeholder="tvly-..." toolName="web_search" />
+            </SettingRow>
+          </Section>
+
+          {/* Memory & Retrieval */}
+          <Section title="Memory & Retrieval">
+            <MemoryStatusRow status={memoryStatus} onRetry={() => { void refreshMemoryStatus(); }} />
+            <SettingRow label="Default memory injection" description="Enable retrieval context on new conversations by default">
+              <button
+                type="button"
+                onClick={() => { void patchMemory({ context_from_memory: !(memCfg?.context_from_memory ?? true) }); }}
+                className="relative w-11 h-6 rounded-full transition-colors cursor-pointer"
+                style={{
+                  background: (memCfg?.context_from_memory ?? true) ? 'var(--color-accent)' : 'var(--color-bg-tertiary)',
+                }}
+              >
+                <span
+                  className="absolute top-0.5 left-0.5 w-5 h-5 rounded-full transition-transform bg-white"
+                  style={{
+                    transform: (memCfg?.context_from_memory ?? true) ? 'translateX(20px)' : 'translateX(0)',
+                    boxShadow: '0 1px 3px rgba(0,0,0,0.2)',
+                  }}
+                />
+              </button>
+            </SettingRow>
+            <SettingRow label="Reranker score gate" description={`${(memCfg?.rerank_min_score ?? 0.25).toFixed(2)} minimum relevance`}>
               <input
                 type="range"
                 min="0"
                 max="1"
                 step="0.05"
-                value={memoryMinScore}
-                onChange={(e) => {
-                  const v = parseFloat(e.target.value);
-                  setMemoryMinScore(v);
-                  try { localStorage.setItem('openjarvis-memory-min-score', String(v)); } catch {}
-                  showSaved();
-                }}
+                value={memCfg?.rerank_min_score ?? 0.25}
+                onChange={(e) => { void patchMemory({ rerank_min_score: parseFloat(e.target.value) }); }}
                 className="w-32 cursor-pointer accent-[var(--color-accent)]"
               />
             </SettingRow>
-            <SettingRow label="Max context tokens" description={`${memoryMaxTokens}`}>
+            <SettingRow label="Stage 1 candidate pool" description={`${memCfg?.stage1_top_k ?? 32} RRF candidates`}>
+              <input
+                type="range"
+                min="8"
+                max="64"
+                step="4"
+                value={memCfg?.stage1_top_k ?? 32}
+                onChange={(e) => { void patchMemory({ stage1_top_k: parseInt(e.target.value) }); }}
+                className="w-32 cursor-pointer accent-[var(--color-accent)]"
+              />
+            </SettingRow>
+            <SettingRow label="Final injected chunks (Top-K)" description={`${memCfg?.final_top_k ?? 6} chunks`}>
+              <input
+                type="range"
+                min="1"
+                max="16"
+                step="1"
+                value={memCfg?.final_top_k ?? 6}
+                onChange={(e) => { void patchMemory({ final_top_k: parseInt(e.target.value) }); }}
+                className="w-32 cursor-pointer accent-[var(--color-accent)]"
+              />
+            </SettingRow>
+            <SettingRow label="Max context tokens" description={`${memCfg?.context_max_tokens ?? 2048} tokens`}>
               <input
                 type="range"
                 min="256"
                 max="8192"
                 step="256"
-                value={memoryMaxTokens}
-                onChange={(e) => {
-                  const v = parseInt(e.target.value);
-                  setMemoryMaxTokens(v);
-                  try { localStorage.setItem('openjarvis-memory-max-tokens', String(v)); } catch {}
-                  showSaved();
-                }}
+                value={memCfg?.context_max_tokens ?? 2048}
+                onChange={(e) => { void patchMemory({ context_max_tokens: parseInt(e.target.value) }); }}
                 className="w-32 cursor-pointer accent-[var(--color-accent)]"
               />
+            </SettingRow>
+            <SettingRow label="MRL embedding dimension" description="Qwen3-Embedding-0.6B Matryoshka slice">
+              <select
+                value={memCfg?.mrl_dim ?? 512}
+                onChange={(e) => { void patchMemory({ mrl_dim: parseInt(e.target.value) }); }}
+                className="text-sm px-3 py-1.5 rounded-lg outline-none cursor-pointer"
+                style={{
+                  background: 'var(--color-bg-secondary)',
+                  color: 'var(--color-text)',
+                  border: '1px solid var(--color-border)',
+                }}
+              >
+                <option value={256}>256</option>
+                <option value={512}>512 (default)</option>
+                <option value={768}>768</option>
+                <option value={1024}>1024</option>
+              </select>
+            </SettingRow>
+            <SettingRow
+              label="Fact extraction cadence"
+              description={`Prompt after ${memCfg?.extract_turn_threshold ?? 5} turns AND ${memCfg?.extract_minutes_threshold ?? 5} min`}
+            >
+              <div className="flex items-center gap-2 text-xs">
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={memCfg?.extract_turn_threshold ?? 5}
+                  onChange={(e) => {
+                    const v = parseInt(e.target.value);
+                    if (!Number.isNaN(v)) void patchMemory({ extract_turn_threshold: v });
+                  }}
+                  aria-label="Extraction turn threshold"
+                  className="w-14 px-2 py-1 rounded text-xs"
+                  style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-text)', border: '1px solid var(--color-border)' }}
+                />
+                <span style={{ color: 'var(--color-text-tertiary)' }}>turns /</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={120}
+                  value={memCfg?.extract_minutes_threshold ?? 5}
+                  onChange={(e) => {
+                    const v = parseInt(e.target.value);
+                    if (!Number.isNaN(v)) void patchMemory({ extract_minutes_threshold: v });
+                  }}
+                  aria-label="Extraction minutes threshold"
+                  className="w-14 px-2 py-1 rounded text-xs"
+                  style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-text)', border: '1px solid var(--color-border)' }}
+                />
+                <span style={{ color: 'var(--color-text-tertiary)' }}>min</span>
+              </div>
             </SettingRow>
           </Section>
 
@@ -881,9 +1011,7 @@ export function SettingsPage() {
                 <span
                   className="w-2 h-2 rounded-full"
                   style={{
-                    background: speechBackendAvailable === true ? 'var(--color-success)'
-                      : speechBackendAvailable === false ? 'var(--color-text-tertiary)'
-                      : 'var(--color-text-tertiary)',
+                    background: speechBackendAvailable === true ? 'var(--color-success)' : 'var(--color-text-tertiary)',
                   }}
                 />
                 <span className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
@@ -893,17 +1021,11 @@ export function SettingsPage() {
                 </span>
               </div>
             </SettingRow>
-            {!speechBackendAvailable && speechBackendAvailable !== null && (
-              <div className="text-xs mt-2 px-1" style={{ color: 'var(--color-text-tertiary)' }}>
-                Set up a speech backend to use voice input.
-                See the <a href="https://open-jarvis.github.io/OpenJarvis/user-guide/tools/" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--color-accent)' }}>documentation</a> for details.
-              </div>
-            )}
           </Section>
 
           {/* Data */}
           <Section title="Data">
-            <SettingRow label="Conversations" description={`${conversations.length} stored locally`}>
+            <SettingRow label="Conversations" description={`${conversations.length} stored`}>
               <div className="flex gap-2">
                 <button
                   onClick={handleExport}
@@ -942,67 +1064,23 @@ export function SettingsPage() {
             </SettingRow>
           </Section>
 
-          {/* Updates */}
-          <Section title="Updates">
-            <SettingRow label="Auto-update" description="Check for new desktop builds automatically every 30 minutes">
-              <button
-                onClick={() => handleAutoUpdateToggle(!autoUpdateEnabled)}
-                className="relative inline-flex h-5 w-9 items-center rounded-full transition-colors"
-                style={{ background: autoUpdateEnabled ? 'var(--color-accent)' : 'var(--color-bg-tertiary)', border: '1px solid var(--color-border)' }}
-              >
-                <span
-                  className="inline-block h-3.5 w-3.5 rounded-full transition-transform"
-                  style={{
-                    background: 'white',
-                    transform: autoUpdateEnabled ? 'translateX(18px)' : 'translateX(2px)',
-                  }}
-                />
-              </button>
-            </SettingRow>
-            <SettingRow label="Check for updates" description="Manually check for a new version right now">
-              <button
-                onClick={handleCheckNow}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors"
-                style={{ background: 'var(--color-bg-tertiary)', border: '1px solid var(--color-border)', color: 'var(--color-text)', cursor: 'pointer' }}
-                disabled={updateCheckState === 'checking'}
-              >
-                <RefreshCw size={12} className={updateCheckState === 'checking' ? 'animate-spin' : ''} />
-                {updateCheckState === 'checking' && 'Checking...'}
-                {updateCheckState === 'available' && 'Update available — see banner above'}
-                {updateCheckState === 'latest' && 'Already up to date'}
-                {updateCheckState === 'idle' && 'Check now'}
-              </button>
-            </SettingRow>
-          </Section>
-
           {/* About */}
           <Section title="About">
-            <div className="text-sm" style={{ color: 'var(--color-text-secondary)' }}>
-              <p className="mb-2">
-                <span className="font-semibold" style={{ color: 'var(--color-text)' }}>OpenJarvis</span> — Programming abstractions for on-device AI.
-              </p>
-              <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-                Part of Intelligence Per Watt, a research initiative at Stanford SAIL.
-              </p>
-              <div className="flex gap-3 mt-3 text-xs">
-                <a
-                  href="https://openjarvis.stanford.edu/"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  style={{ color: 'var(--color-accent)' }}
-                >
-                  Project site
-                </a>
-                <a
-                  href="https://open-jarvis.github.io/OpenJarvis/"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  style={{ color: 'var(--color-accent)' }}
-                >
-                  Documentation
-                </a>
-              </div>
-            </div>
+            <SettingRow label="Runtime version" description="Local Assistant (OpenJarvis)">
+              <span className="text-xs font-mono" style={{ color: 'var(--color-text-secondary)' }}>
+                {assistantSettings?.version || 'local'}
+              </span>
+            </SettingRow>
+            <SettingRow label="State directory" description="Databases, credentials, and config">
+              <span className="text-xs font-mono break-all" style={{ color: 'var(--color-text-secondary)' }}>
+                {assistantSettings?.assistant_dir || './.assistant'}
+              </span>
+            </SettingRow>
+            <SettingRow label="Workspace directory" description="Allowed agent workspace root">
+              <span className="text-xs font-mono break-all" style={{ color: 'var(--color-text-secondary)' }}>
+                {assistantSettings?.workspace_dir || './workspace'}
+              </span>
+            </SettingRow>
           </Section>
         </div>
       </div>
