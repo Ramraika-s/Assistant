@@ -159,6 +159,7 @@ def _resolve_server_model(
     engine_name: str,
     engine: object,
     all_models: dict[str, list[str]],
+    primary_engine_name: str | None = None,
 ) -> str:
     """Pick a startup model that is present on the active server engine.
 
@@ -183,6 +184,13 @@ def _resolve_server_model(
     for candidate in candidates:
         if candidate and (not available or candidate in available):
             return candidate
+
+    if primary_engine_name and primary_engine_name != engine_name:
+        primary_models = _unique_model_ids(
+            list(all_models.get(primary_engine_name, []))
+        )
+        if primary_models:
+            return primary_models[0]
 
     return available[0] if available else ""
 
@@ -328,6 +336,7 @@ def serve(
         sys.exit(1)
 
     engine_name, engine = resolved
+    primary_engine_name = engine_name
 
     # Apply security guardrails
     from openjarvis.security import setup_security
@@ -431,6 +440,7 @@ def serve(
         engine_name=engine_name,
         engine=engine,
         all_models=all_models,
+        primary_engine_name=primary_engine_name,
     )
     if configured_model and model_name and model_name != configured_model:
         console.print(
@@ -869,9 +879,15 @@ def serve(
         cors_origins=cors_origins,
     )
 
+    backends_line = (
+        f"  Backends: [dim]{', '.join(k for k, _ in multi_entries)}[/dim]\n"
+        if engine_name == "multi"
+        else ""
+    )
     console.print(
         f"[green]Starting OpenJarvis API server[/green]\n"
-        f"  Engine: [cyan]{engine_name}[/cyan]\n"
+        f"  Engine: [cyan]{primary_engine_name}[/cyan]\n"
+        f"{backends_line}"
         f"  Model:  [cyan]{model_name}[/cyan]\n"
         f"  Agent:  [cyan]{agent_key or 'none'}[/cyan]\n"
         f"  URL:    [cyan]http://{bind_host}:{bind_port}[/cyan]"

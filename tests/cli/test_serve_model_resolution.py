@@ -62,3 +62,30 @@ def test_server_model_keeps_explicit_cli_model() -> None:
     )
 
     assert model == "explicit-model"
+
+
+def test_server_model_prefers_primary_engine_over_secondary_multi_models() -> None:
+    cfg = JarvisConfig()
+    cfg.server.model = ""
+    cfg.intelligence.default_model = ""
+    cfg.intelligence.fallback_model = ""
+
+    model = _resolve_server_model(
+        None,
+        config=cfg,
+        engine_name="multi",
+        engine=_FakeEngine(
+            ["bigcode/starcoder2-15b", "Huihui-Qwen3.5-4B-abliterated.Q5_K_M.gguf"]
+        ),
+        all_models={
+            "llamacpp": ["Huihui-Qwen3.5-4B-abliterated.Q5_K_M.gguf"],
+            "nim": ["bigcode/starcoder2-15b"],
+            "multi": [
+                "bigcode/starcoder2-15b",
+                "Huihui-Qwen3.5-4B-abliterated.Q5_K_M.gguf",
+            ],
+        },
+        primary_engine_name="llamacpp",
+    )
+
+    assert model == "Huihui-Qwen3.5-4B-abliterated.Q5_K_M.gguf"
