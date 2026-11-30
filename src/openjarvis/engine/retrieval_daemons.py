@@ -396,9 +396,12 @@ class Qwen3EmbeddingClient(_ManagedLlamaSidecar):
     def is_available(self) -> bool:
         return self.is_available_on_disk() or self.is_healthy(timeout=1.0)
 
-    def _request_embeddings(self, inputs: Sequence[str]) -> List[np.ndarray]:
+    def _request_embeddings(
+        self, inputs: Sequence[str], *, mrl_dim: Optional[int] = None
+    ) -> List[np.ndarray]:
         self.ensure_running()
         self.touch()
+        target_dim = int(mrl_dim) if mrl_dim is not None else self._mrl_dim
         resp = httpx.post(
             f"{self.base_url}/v1/embeddings",
             json={"model": DEFAULT_EMBED_ALIAS, "input": list(inputs)},
@@ -413,7 +416,7 @@ class Qwen3EmbeddingClient(_ManagedLlamaSidecar):
                 f"Embedding count mismatch: expected {len(inputs)}, got {len(data)}"
             )
         return [
-            slice_and_normalize_embedding(item["embedding"], self._mrl_dim)
+            slice_and_normalize_embedding(item["embedding"], target_dim)
             for item in data
         ]
 
@@ -451,13 +454,15 @@ class Qwen3EmbeddingClient(_ManagedLlamaSidecar):
                 results[i] = vec.tobytes()
         return results
 
-    def embed_query(self, query: str) -> Optional[np.ndarray]:
+    def embed_query(
+        self, query: str, *, mrl_dim: Optional[int] = None
+    ) -> Optional[np.ndarray]:
         """Embed a search query with the Qwen3 English retrieval instruction."""
         cleaned = (query or "").strip()
         if not cleaned:
             return None
         formatted = f"Instruct: {QUERY_INSTRUCTION}\nQuery: {cleaned}"
-        vecs = self._request_embeddings([formatted])
+        vecs = self._request_embeddings([formatted], mrl_dim=mrl_dim)
         return vecs[0] if vecs else None
 
     # Compatibility interface for KnowledgeStore / IngestionPipeline

@@ -371,9 +371,7 @@ def memory_stats(request: Request):
             except Exception:  # noqa: BLE001
                 hybrid_ready = False
 
-        backend_label = (
-            "SQLite Hybrid FTS5 + Qwen3" if hybrid_ready else "SQLite FTS5"
-        )
+        backend_label = "SQLite Hybrid FTS5 + Qwen3" if hybrid_ready else "SQLite FTS5"
         return {
             "entries": mem_entries + knowledge_entries,
             "memory_entries": mem_entries,
@@ -756,7 +754,9 @@ def memory_index(req: MemoryIndexRequest, request: Request):
             raise HTTPException(status_code=503, detail="Memory is not configured")
 
         chunks = ingest_path(target)
-        vecs, emb_model = _try_embed_texts([c.content for c in chunks]) if chunks else (None, "")
+        vecs, emb_model = (
+            _try_embed_texts([c.content for c in chunks]) if chunks else (None, "")
+        )
         stored = 0
         for idx, chunk in enumerate(chunks):
             source_val = str(getattr(chunk, "source", str(target)))
@@ -925,8 +925,7 @@ def _query_chat_telemetry(
     conn.row_factory = sqlite3.Row
     try:
         cols = {
-            row[1]
-            for row in conn.execute("PRAGMA table_info(telemetry)").fetchall()
+            row[1] for row in conn.execute("PRAGMA table_info(telemetry)").fetchall()
         }
         has_task_type = "task_type" in cols
         where = []
@@ -945,7 +944,8 @@ def _query_chat_telemetry(
             SELECT
                 COUNT(*) AS total_requests,
                 COALESCE(SUM(CASE WHEN total_tokens > 0 THEN total_tokens
-                                  ELSE prompt_tokens + completion_tokens END), 0) AS total_tokens,
+                                  ELSE prompt_tokens + completion_tokens END), 0)
+                    AS total_tokens,
                 COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
                 COALESCE(SUM(energy_joules), 0.0) AS total_energy_j,
                 COALESCE(SUM(latency_seconds), 0.0) AS total_latency_s,
@@ -1026,7 +1026,7 @@ async def telemetry_stats(request: Request, scope: str = "session"):
 
 @telemetry_router.get("/energy")
 async def telemetry_energy(request: Request, scope: str = "session"):
-    """Get hardware energy telemetry (filtered to energy_joules > 0 & task_type = 'chat')
+    """Get hardware energy telemetry (energy_joules > 0 & task_type = 'chat')
     plus live hwmon power and dual CPU/iGPU temperatures."""
     live = _read_live_hwmon_sensors(request)
     try:

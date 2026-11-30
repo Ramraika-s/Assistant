@@ -109,7 +109,7 @@ except ImportError:
     ConnectRequest = None  # type: ignore[assignment,misc]
 
 
-def create_connectors_router():
+def create_connectors_router(event_hub: Any = None):
     """Return an APIRouter with /connectors endpoints.
 
     Importing FastAPI inside the factory avoids a hard import-time
@@ -295,6 +295,35 @@ def create_connectors_router():
 
         return wrapped
 
+    def _emit_indexing_progress(
+        connector_id: str,
+        *,
+        state: str,
+        items_synced: int = 0,
+        items_total: int = 0,
+        new_items_synced: Optional[int] = None,
+        error: Optional[str] = None,
+    ) -> None:
+        if event_hub is None:
+            return
+        payload = {
+            "type": "indexing_progress",
+            "connector_id": connector_id,
+            "state": state,
+            "items_synced": items_synced,
+            "items_total": items_total,
+            "processed_chunks": items_synced,
+            "total_chunks": items_total,
+            "new_items_synced": new_items_synced,
+            "error": error,
+        }
+        try:
+            pub_ts = getattr(event_hub, "publish_threadsafe", None)
+            if callable(pub_ts):
+                pub_ts(payload)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _publish_sync_state(
         connector_id: str,
         generation: int,
@@ -360,11 +389,47 @@ def create_connectors_router():
         cancel_event = threading.Event()
 
         def _run_sync() -> None:
+            import time as _time
+
+            last_emit = [0.0]
+
+            def _emit_now(
+                state_name: str,
+                *,
+                synced: int = baseline_items,
+                err: Optional[str] = None,
+                force: bool = False,
+            ) -> None:
+                now = _time.monotonic()
+                if not force and (now - last_emit[0]) < 0.25:
+                    return
+                last_emit[0] = now
+                items_total = 0
+                try:
+                    st = instance.sync_status()
+                    items_total = int(getattr(st, "items_total", 0) or 0)
+                except Exception:
+                    pass
+                _emit_indexing_progress(
+                    connector_id,
+                    state=state_name,
+                    items_synced=synced,
+                    items_total=items_total,
+                    new_items_synced=max(0, synced - baseline_items),
+                    error=err,
+                )
+
             try:
                 from openjarvis.connectors.embeddings import default_embedder
                 from openjarvis.connectors.pipeline import IngestionPipeline
                 from openjarvis.connectors.store import KnowledgeStore
                 from openjarvis.connectors.sync_engine import SyncEngine
+
+                final_synced = [baseline_items]
+
+                def _on_progress(total_synced: int) -> None:
+                    final_synced[0] = total_synced
+                    _emit_now("syncing", synced=total_synced)
 
                 with KnowledgeStore() as store:
                     with SyncEngine(
@@ -372,7 +437,14 @@ def create_connectors_router():
                             store=store, embedder=default_embedder()
                         ),
                     ) as engine:
-                        engine.sync(instance, cancel_event=cancel_event)
+                        engine.sync(
+                            instance,
+                            cancel_event=cancel_event,
+                            on_progress=_on_progress,
+                        )
+                        cp = engine.get_checkpoint(connector_id)
+                        if cp and cp.get("items_synced") is not None:
+                            final_synced[0] = int(cp["items_synced"])
                 final_state = "cancelled" if cancel_event.is_set() else "complete"
                 logger.info("Sync %s for %s", final_state, connector_id)
                 _publish_sync_state(
@@ -384,6 +456,7 @@ def create_connectors_router():
                         "baseline_items": baseline_items,
                     },
                 )
+                _emit_now(final_state, synced=final_synced[0], force=True)
             except Exception as exc:
                 if cancel_event.is_set():
                     _publish_sync_state(
@@ -395,6 +468,7 @@ def create_connectors_router():
                             "baseline_items": baseline_items,
                         },
                     )
+                    _emit_now("cancelled", force=True)
                     return
                 error_msg = _translate_sync_error(str(exc))
                 logger.error("Sync failed for %s: %s", connector_id, error_msg)
@@ -407,6 +481,7 @@ def create_connectors_router():
                         "baseline_items": baseline_items,
                     },
                 )
+                _emit_now("error", err=error_msg, force=True)
 
         t = threading.Thread(target=_run_sync, daemon=True)
         with _sync_lock:
@@ -423,6 +498,13 @@ def create_connectors_router():
             _sync_cancel_events[connector_id] = cancel_event
             _sync_threads[connector_id] = t
             t.start()
+        _emit_indexing_progress(
+            connector_id,
+            state="syncing",
+            items_synced=baseline_items,
+            items_total=0,
+            new_items_synced=0,
+        )
         return "started"
 
     # ------------------------------------------------------------------
@@ -1132,6 +1214,7 @@ def create_connectors_router():
                     **_sync_state.get(connector_id, {}),
                     "state": "stopping",
                 }
+                _emit_indexing_progress(connector_id, state="stopping")
                 return {"connector_id": connector_id, "status": "cancelling"}
         return {"connector_id": connector_id, "status": "idle"}
 

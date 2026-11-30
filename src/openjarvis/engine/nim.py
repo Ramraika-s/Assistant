@@ -57,7 +57,9 @@ def list_configured_nim_models() -> List[str]:
     return sorted(load_nim_model_keys().keys())
 
 
-def resolve_nim_api_key(model: Optional[str] = None, fallback: Optional[str] = None) -> Optional[str]:
+def resolve_nim_api_key(
+    model: Optional[str] = None, fallback: Optional[str] = None
+) -> Optional[str]:
     """Resolve per-model NVIDIA NIM API key, falling back to ``NIM_API_KEY``.
 
     When *model* is ``None`` (engine-level ``health()`` / ``list_models()`` probes)
@@ -96,6 +98,7 @@ class NIMEngine(InferenceEngine):
 
     def __init__(self, host: str | None = None, *, timeout: float = 600.0) -> None:
         from openjarvis.core.env_loader import load_repo_dotenv
+
         load_repo_dotenv()
 
         env_host = os.environ.get("NIM_HOST")
@@ -145,7 +148,9 @@ class NIMEngine(InferenceEngine):
             payload["tool_choice"] = "auto"
         try:
             url = f"{self._api_prefix}/chat/completions"
-            resp = self._client.post(url, json=payload, headers=self._get_headers(model))
+            resp = self._client.post(
+                url, json=payload, headers=self._get_headers(model)
+            )
             resp.raise_for_status()
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise EngineConnectionError(
@@ -300,7 +305,9 @@ class NIMEngine(InferenceEngine):
                         delta = choice.get("delta") or {}
                         finish = choice.get("finish_reason")
                         content = delta.get("content")
-                        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                        reasoning = delta.get("reasoning_content") or delta.get(
+                            "reasoning"
+                        )
                         tool_calls = delta.get("tool_calls")
 
                         if content or reasoning or tool_calls or finish or usage:
@@ -324,7 +331,9 @@ class NIMEngine(InferenceEngine):
 
     def list_models(self) -> List[str]:
         configured = list_configured_nim_models()
-        has_global_key = bool(self._api_key or os.environ.get("NIM_API_KEY", "").strip())
+        has_global_key = bool(
+            self._api_key or os.environ.get("NIM_API_KEY", "").strip()
+        )
         if self.is_cloud and configured and not has_global_key:
             # Per-model key mode: only advertise models that have an nvapi-... key.
             return configured

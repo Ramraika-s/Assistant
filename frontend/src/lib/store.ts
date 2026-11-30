@@ -16,6 +16,7 @@ import type {
   TokenUsage,
 } from '../types';
 import type { ManagedAgent, ServerConversation, ServerConversationMessage } from './api';
+import type { SyncStatus } from '../types/connectors';
 import {
   listServerConversations,
   createServerConversation,
@@ -82,6 +83,7 @@ export interface AgentEvent {
 
 const CONVERSATIONS_KEY = 'openjarvis-conversations';
 const SETTINGS_KEY = 'openjarvis-settings';
+const pendingServerCreations = new Map<string, Promise<unknown>>();
 
 interface ConversationStore {
   version: 1;
@@ -300,6 +302,9 @@ interface AppState {
   // Model loading
   modelLoading: boolean;
   setModelLoading: (loading: boolean) => void;
+
+  // Connector indexing progress (SSE indexing_progress)
+  indexingProgress: Record<string, SyncStatus>;
 }
 
 export const useAppStore = create<AppState>((set, get) => {
@@ -316,6 +321,7 @@ export const useAppStore = create<AppState>((set, get) => {
         ? initial.conversations[initial.activeId].messages
         : [],
     streamState: INITIAL_STREAM,
+    indexingProgress: {},
 
     models: [],
     modelsLoading: true,
@@ -471,6 +477,37 @@ export const useAppStore = create<AppState>((set, get) => {
         refreshActiveAndList();
       });
 
+      es.addEventListener('indexing_progress', (ev: MessageEvent) => {
+        try {
+          const data = JSON.parse(ev.data) as Partial<SyncStatus> & {
+            connector_id?: string;
+            processed_chunks?: number;
+            total_chunks?: number;
+          };
+          const cid = data.connector_id;
+          if (!cid) return;
+          set((state) => {
+            const prev = state.indexingProgress[cid];
+            return {
+              indexingProgress: {
+                ...state.indexingProgress,
+                [cid]: {
+                  state: (data.state as SyncStatus['state']) ?? prev?.state ?? 'syncing',
+                  items_synced: data.items_synced ?? data.processed_chunks ?? prev?.items_synced ?? 0,
+                  items_total: data.items_total ?? data.total_chunks ?? prev?.items_total ?? 0,
+                  new_items_synced: data.new_items_synced ?? prev?.new_items_synced ?? null,
+                  last_sync: data.last_sync ?? prev?.last_sync ?? null,
+                  oldest_item_date: data.oldest_item_date ?? prev?.oldest_item_date ?? null,
+                  error: data.error !== undefined ? data.error : (prev?.error ?? null),
+                },
+              },
+            };
+          });
+        } catch {
+          // ignore malformed SSE frame
+        }
+      });
+
       return () => {
         try {
           es?.close();
@@ -530,12 +567,17 @@ export const useAppStore = create<AppState>((set, get) => {
         activeId: conv.id,
         messages: [],
       });
-      createServerConversation({
+      const creation = createServerConversation({
         id: conv.id,
         title: conv.title,
         model_id: conv.model,
         memory_enabled: conv.memoryEnabled ?? true,
-      }).catch(() => { });
+      })
+        .catch(() => { })
+        .finally(() => {
+          pendingServerCreations.delete(conv.id);
+        });
+      pendingServerCreations.set(conv.id, creation);
       return conv.id;
     },
 
@@ -599,9 +641,16 @@ export const useAppStore = create<AppState>((set, get) => {
 
     addMessage: (conversationId: string, message: ChatMessage) => {
       const store = loadConversations();
-      const conv = store.conversations[conversationId];
-      if (!conv) return;
-      conv.messages.push(message);
+      let conv = store.conversations[conversationId];
+      if (!conv) {
+        const memConv = get().conversations.find((c) => c.id === conversationId);
+        if (!memConv) return;
+        conv = { ...memConv, messages: [...memConv.messages] };
+        store.conversations[conversationId] = conv;
+      }
+      if (!conv.messages.some((m) => m.id === message.id)) {
+        conv.messages.push(message);
+      }
       conv.updatedAt = Date.now();
       if (message.role === 'user' && conv.title === 'New chat') {
         conv.title =
@@ -618,13 +667,18 @@ export const useAppStore = create<AppState>((set, get) => {
         set({ conversations });
       }
       if (message.role === 'user' && message.content.trim()) {
-        appendServerMessage(conversationId, {
-          id: message.id,
-          role: 'user',
-          content: message.content,
-          model_id: get().selectedModel || '',
-          mirror_to_telegram: true,
-        }).catch(() => { });
+        const pending = pendingServerCreations.get(conversationId) ?? Promise.resolve();
+        pending
+          .then(() =>
+            appendServerMessage(conversationId, {
+              id: message.id,
+              role: 'user',
+              content: message.content,
+              model_id: get().selectedModel || '',
+              mirror_to_telegram: true,
+            }),
+          )
+          .catch(() => { });
       }
     },
 
@@ -641,8 +695,13 @@ export const useAppStore = create<AppState>((set, get) => {
       context?: ContextProvenance,
     ) => {
       const store = loadConversations();
-      const conv = store.conversations[conversationId];
-      if (!conv) return;
+      let conv = store.conversations[conversationId];
+      if (!conv) {
+        const memConv = get().conversations.find((c) => c.id === conversationId);
+        if (!memConv) return;
+        conv = { ...memConv, messages: [...memConv.messages] };
+        store.conversations[conversationId] = conv;
+      }
       const lastMsg = conv.messages[conv.messages.length - 1];
       if (lastMsg && lastMsg.role === 'assistant') {
         lastMsg.content = content;
@@ -737,7 +796,8 @@ export const useAppStore = create<AppState>((set, get) => {
             c.id === activeId ? { ...c, model } : c,
           ),
         }));
-        patchServerConversation(activeId, { model_id: model }).catch(() => { });
+        const pending = pendingServerCreations.get(activeId) ?? Promise.resolve();
+        pending.then(() => patchServerConversation(activeId, { model_id: model })).catch(() => { });
       }
     },
     setServerInfo: (info: ServerInfo | null) => set({ serverInfo: info }),

@@ -20,7 +20,7 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from openjarvis.connectors._stubs import BaseConnector
 from openjarvis.connectors.pipeline import IngestionPipeline
@@ -88,6 +88,7 @@ class SyncEngine:
         connector: BaseConnector,
         *,
         cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[int], None]] = None,
     ) -> int:
         """Run a full sync for *connector* and return the number of items ingested.
 
@@ -130,7 +131,15 @@ class SyncEngine:
                 batch.append(doc)
 
                 if len(batch) >= _BATCH_SIZE:
-                    items_ingested += self._pipeline.ingest(batch)
+                    if on_progress is not None:
+                        items_ingested += self._pipeline.ingest(
+                            batch,
+                            on_progress=lambda chunk_delta: on_progress(
+                                prior_items + items_ingested + chunk_delta
+                            ),
+                        )
+                    else:
+                        items_ingested += self._pipeline.ingest(batch)
                     batch = []
                     # Progress checkpoint: track cursor/items so a later
                     # retry can resume from here, but must NOT advance
@@ -143,10 +152,22 @@ class SyncEngine:
                         prior_items + items_ingested,
                         cursor=current_cursor,
                     )
+                    if on_progress is not None:
+                        on_progress(prior_items + items_ingested)
 
             # Ingest any remaining documents.
             if batch and not (cancel_event is not None and cancel_event.is_set()):
-                items_ingested += self._pipeline.ingest(batch)
+                if on_progress is not None:
+                    items_ingested += self._pipeline.ingest(
+                        batch,
+                        on_progress=lambda chunk_delta: on_progress(
+                            prior_items + items_ingested + chunk_delta
+                        ),
+                    )
+                else:
+                    items_ingested += self._pipeline.ingest(batch)
+                if on_progress is not None:
+                    on_progress(prior_items + items_ingested)
 
         except Exception as exc:
             self._save_checkpoint(

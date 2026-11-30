@@ -1,4 +1,4 @@
-"""Linux hwmon energy & thermal monitor (AMD APU PPT via amdgpu + k10temp + BAT fallback).
+"""Linux hwmon energy & thermal monitor (AMD APU PPT + k10temp + BAT fallback).
 
 Discovers sysfs sensors dynamically by ``/sys/class/hwmon/hwmon*/name`` (never
 hardcoding hwmon indices):

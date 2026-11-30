@@ -367,11 +367,17 @@ async def run_fact_extraction_for_conversation(
 
     # Coordinate with :8080 stream gate so local extraction never collides with
     # active chat streams or context preset reloads.
-    is_local = not (
-        chosen_model.startswith("nim:") or chosen_model.startswith("cloud:")
-    )
+    is_cloud = chosen_model.startswith(("nim:", "cloud:"))
+    if not is_cloud:
+        try:
+            from openjarvis.server.routes import _uses_direct_cloud_router
+
+            if _uses_direct_cloud_router(engine, chosen_model):
+                is_cloud = True
+        except Exception:  # noqa: BLE001
+            pass
     gate = None
-    if is_local:
+    if not is_cloud:
         try:
             from openjarvis.engine.llamacpp_launcher import get_llamacpp_launcher
 
@@ -381,7 +387,7 @@ async def run_fact_extraction_for_conversation(
 
     extractor = FactExtractor(engine, model=chosen_model)
     if gate is not None:
-        async with gate.stream():
+        async with gate.background_extraction():
             ops = await asyncio.to_thread(
                 extractor.extract_operations,
                 turns,

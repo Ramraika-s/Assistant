@@ -290,7 +290,7 @@ class UnifiedRetriever:
                     q_vec = arr / norm
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "Embedding daemon unavailable for query; using FTS5-only Stage 1: %s",
+                    "Embedding daemon unavailable for query; FTS5-only Stage 1: %s",
                     exc,
                 )
 
@@ -381,7 +381,7 @@ class UnifiedRetriever:
                     return self._apply_token_budget(reranked[: self.final_top_k])
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "Reranker daemon unavailable; falling back to Stage 1 RRF scores: %s",
+                    "Reranker daemon unavailable; falling back to Stage 1 RRF: %s",
                     exc,
                 )
 
@@ -409,7 +409,14 @@ class UnifiedRetriever:
         if fstore is None:
             return []
         try:
-            all_facts = [f for f in fstore.list() if f.trusted_for_recall]
+            raw_facts = (
+                fstore.list()
+                if hasattr(fstore, "list")
+                else fstore.list_facts()
+                if hasattr(fstore, "list_facts")
+                else []
+            )
+            all_facts = [f for f in raw_facts if getattr(f, "trusted_for_recall", True)]
         except Exception:  # noqa: BLE001
             logger.debug("Fact store read failed", exc_info=True)
             return []

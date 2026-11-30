@@ -267,7 +267,8 @@ class ConversationStore:
             return self.get_conversation(conv_id, include_messages=False)
 
     def delete_conversation(self, conv_id: str) -> bool:
-        """Delete messages explicitly before conversation so messages_fts stays synced."""
+        """Delete messages explicitly before conversation so messages_fts stays
+        in sync."""
         with self._lock:
             with self._conn:
                 self._conn.execute(
@@ -328,7 +329,8 @@ class ConversationStore:
                     ):
                         clean_title = " ".join(content.strip().split())[:60]
                         self._conn.execute(
-                            "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                            "UPDATE conversations SET title = ?, updated_at = ? "
+                            "WHERE id = ?",
                             (clean_title, now, conv_id),
                         )
                     else:
@@ -456,7 +458,7 @@ class ConversationStore:
             return sum(1 for m in msgs if m["role"] == "user")
 
     def snooze_extraction(self, conv_id: str) -> Optional[Dict[str, Any]]:
-        """Update last_prompted_msg_id & last_prompted_at without touching last_extracted_msg_id."""
+        """Update last_prompted_msg_id and last_prompted_at cleanly."""
         now = time.time()
         with self._lock:
             latest = self._conn.execute(
@@ -535,8 +537,7 @@ class ConversationStore:
     def archive_telegram_thread(
         self, chat_id: str | int, *, default_model_id: str = ""
     ) -> Dict[str, Any]:
-        """Flip current active Telegram thread to telegram_active=0 (keeping external_chat_id)
-        and open a fresh active thread."""
+        """Flip active Telegram thread to telegram_active=0 and open a fresh thread."""
         cid_str = str(chat_id).strip()
         now = time.time()
         with self._lock:

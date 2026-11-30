@@ -52,7 +52,8 @@ def resolve_context_tokens(preset: str) -> int:
     key = preset.strip().lower().replace("-", "_").replace(" ", "_")
     if key not in CONTEXT_PRESETS:
         raise ValueError(
-            f"Unknown context preset {preset!r}. Choose from: {', '.join(CONTEXT_PRESETS)}"
+            f"Unknown context preset {preset!r}. "
+            f"Choose from: {', '.join(CONTEXT_PRESETS)}"
         )
     return CONTEXT_PRESETS[key]
 
@@ -172,7 +173,7 @@ class LlamaStreamGate:
 
 
 class LlamaCppLauncher:
-    """Lazy, warm-idle-reaping process manager for ``llama.cpp/build/bin/llama-server``."""
+    """Lazy, warm-idle-reaping process manager for ``llama-server``."""
 
     def __init__(
         self,
@@ -395,7 +396,7 @@ class LlamaCppLauncher:
         *,
         context_preset: Optional[str] = None,
     ) -> str:
-        """Lazily start or switch ``llama-server`` to *model_name* and return its base URL."""
+        """Lazily start or switch ``llama-server`` and return its base URL."""
         preset = (
             (context_preset or self._context_preset)
             .strip()
@@ -497,7 +498,8 @@ class LlamaCppLauncher:
                     idle_for = time.monotonic() - self._last_used
                     if idle_for >= self._idle_timeout:
                         logger.info(
-                            "Stopping idle llama-server after %.0fs to free GPU VRAM (model=%s)",
+                            "Stopping idle llama-server after %.0fs "
+                            "to free GPU VRAM (model=%s)",
                             idle_for,
                             self._active_model,
                         )

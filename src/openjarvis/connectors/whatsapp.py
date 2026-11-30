@@ -143,7 +143,7 @@ class WhatsAppConnector(BaseConnector):
     # ------------------------------------------------------------------
 
     def is_connected(self) -> bool:
-        """Return ``True`` if an export directory is configured, exists, and has .txt files."""
+        """Return ``True`` if export dir is configured, exists, and has .txt files."""
         if self._export_path is None or not self._export_path.is_dir():
             return False
         return any(self._export_path.glob("*.txt"))

@@ -10,9 +10,10 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from openjarvis.core.events import EventType, get_event_bus
 from openjarvis.core.paths import get_config_dir
@@ -55,6 +56,8 @@ def _encode_embedding(
         return None
     if isinstance(vec, (bytes, bytearray, memoryview)):
         return bytes(vec)
+    import numpy as np
+
     arr = np.asarray(vec, dtype=np.float32)
     if arr.ndim != 1 or arr.size == 0:
         return None
@@ -120,7 +123,8 @@ class SQLiteMemory(MemoryBackend):
                 self._conn.execute("ALTER TABLE documents ADD COLUMN embedding BLOB")
             if "embedding_model" not in existing_cols:
                 self._conn.execute(
-                    "ALTER TABLE documents ADD COLUMN embedding_model TEXT NOT NULL DEFAULT ''"
+                    "ALTER TABLE documents ADD COLUMN "
+                    "embedding_model TEXT NOT NULL DEFAULT ''"
                 )
 
             if self._has_fts5:
@@ -135,18 +139,25 @@ class SQLiteMemory(MemoryBackend):
                         tokenize='porter unicode61'
                     );
 
-                    CREATE TRIGGER IF NOT EXISTS documents_ai AFTER INSERT ON documents BEGIN
+                    CREATE TRIGGER IF NOT EXISTS documents_ai
+                    AFTER INSERT ON documents BEGIN
                         INSERT INTO documents_fts(rowid, content, source)
                         VALUES (new.rowid, new.content, new.source);
                     END;
 
-                    CREATE TRIGGER IF NOT EXISTS documents_ad AFTER DELETE ON documents BEGIN
-                        INSERT INTO documents_fts(documents_fts, rowid, content, source)
+                    CREATE TRIGGER IF NOT EXISTS documents_ad
+                    AFTER DELETE ON documents BEGIN
+                        INSERT INTO documents_fts(
+                            documents_fts, rowid, content, source
+                        )
                         VALUES ('delete', old.rowid, old.content, old.source);
                     END;
 
-                    CREATE TRIGGER IF NOT EXISTS documents_au AFTER UPDATE ON documents BEGIN
-                        INSERT INTO documents_fts(documents_fts, rowid, content, source)
+                    CREATE TRIGGER IF NOT EXISTS documents_au
+                    AFTER UPDATE ON documents BEGIN
+                        INSERT INTO documents_fts(
+                            documents_fts, rowid, content, source
+                        )
                         VALUES ('delete', old.rowid, old.content, old.source);
                         INSERT INTO documents_fts(rowid, content, source)
                         VALUES (new.rowid, new.content, new.source);
@@ -173,7 +184,10 @@ class SQLiteMemory(MemoryBackend):
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO documents (id, content, source, metadata, created_at, embedding, embedding_model)
+                INSERT INTO documents (
+                    id, content, source, metadata,
+                    created_at, embedding, embedding_model
+                )
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
@@ -245,7 +259,10 @@ class SQLiteMemory(MemoryBackend):
                     emb_blob = _encode_embedding(emb_raw)
                     self._conn.execute(
                         """
-                        INSERT INTO documents (id, content, source, metadata, created_at, embedding, embedding_model)
+                        INSERT INTO documents (
+                            id, content, source, metadata,
+                            created_at, embedding, embedding_model
+                        )
                         VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
@@ -357,6 +374,8 @@ class SQLiteMemory(MemoryBackend):
         top_k: int = 32,
     ) -> List[RetrievalResult]:
         """Cosine-similarity scan over embedded documents in ``documents``."""
+        import numpy as np
+
         q = np.asarray(query_vec, dtype=np.float32)
         if q.ndim != 1 or q.size == 0:
             return []

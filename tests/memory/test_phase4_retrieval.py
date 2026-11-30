@@ -1,4 +1,4 @@
-"""Phase 4 tests: pure-Python SQLiteMemory, LocalFactStore atomic RMW, FactExtractor ops,
+"""Phase 4 tests: pure-Python SQLiteMemory, LocalFactStore atomic RMW, FactExtractor,
 UnifiedRetriever two-stage pipeline, and /v1/memory/* endpoints."""
 
 from __future__ import annotations
@@ -270,3 +270,28 @@ def test_memory_api_endpoints_crud_and_fallback(tmp_path: Path):
     assert client.delete(f"/v1/memory/facts/{fact_id}").status_code == 200
     assert client.delete(f"/v1/memory/facts/{fact_id}").status_code == 404
     app.state.memory_backend.close()
+
+
+def test_qwen3_embed_query_accepts_mrl_dim(monkeypatch, tmp_path):
+    from unittest.mock import patch
+
+    from openjarvis.engine.retrieval_daemons import Qwen3EmbeddingClient
+
+    client = Qwen3EmbeddingClient(repo_root=tmp_path, port=18081)
+    monkeypatch.setattr(client, "ensure_running", lambda: None)
+    monkeypatch.setattr(client, "touch", lambda: None)
+
+    mock_resp = type(
+        "_Resp",
+        (),
+        {
+            "raise_for_status": lambda self: None,
+            "json": lambda self: {
+                "data": [{"index": 0, "embedding": [float(i + 1) for i in range(1024)]}]
+            },
+        },
+    )()
+    with patch("httpx.post", return_value=mock_resp):
+        vec = client.embed_query("check mrl slicing", mrl_dim=512)
+    assert vec is not None
+    assert vec.shape == (512,)

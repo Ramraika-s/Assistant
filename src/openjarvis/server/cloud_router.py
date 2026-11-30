@@ -21,7 +21,8 @@ from openjarvis.core.types import Message
 # Key / provider detection
 # ---------------------------------------------------------------------------
 
-_CLOUD_ENV_FILE = get_config_dir() / "cloud-keys.env"
+_DEFAULT_CLOUD_ENV_FILE = get_config_dir() / "cloud-keys.env"
+_CLOUD_ENV_FILE = _DEFAULT_CLOUD_ENV_FILE
 
 _OPENAI_PREFIXES = ("gpt-", "o1-", "o3-", "o4-", "chatgpt-")
 _ANTHROPIC_PREFIXES = ("claude-",)
@@ -44,9 +45,14 @@ _LOCAL_HF_ORGS = (
 def _load_keys() -> dict[str, str]:
     """Read available cloud keys every call so live updates are picked up."""
     keys: dict[str, str] = {}
+    env_file = (
+        _CLOUD_ENV_FILE
+        if _CLOUD_ENV_FILE != _DEFAULT_CLOUD_ENV_FILE
+        else get_config_dir() / "cloud-keys.env"
+    )
     # File first, then fall back to process environment
-    if _CLOUD_ENV_FILE.exists():
-        for raw in _CLOUD_ENV_FILE.read_text(encoding="utf-8").splitlines():
+    if env_file.exists():
+        for raw in env_file.read_text(encoding="utf-8").splitlines():
             line = raw.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
@@ -66,6 +72,9 @@ def _load_keys() -> dict[str, str]:
         "OPENROUTER_API_KEY",
         "MINIMAX_API_KEY",
         "ATLASCLOUD_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENAI_CODEX_API_KEY",
+        "NIM_API_KEY",
     ):
         val = os.environ.get(name)
         if val:

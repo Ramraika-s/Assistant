@@ -77,7 +77,8 @@ class TestAuthMiddleware:
         resp = client.get("/metrics", headers={"Authorization": "Bearer oj_sk_test123"})
         assert resp.status_code == 200
 
-    def test_no_key_configured_allows_all(self):
+    def test_no_key_configured_allows_all(self, monkeypatch):
+        monkeypatch.delenv("OPENJARVIS_API_KEY", raising=False)
         client = TestClient(_make_app(""))
         resp = client.get("/v1/models")
         assert resp.status_code == 200
@@ -131,8 +132,9 @@ class TestApiDocsAreGated:
             assert r.status_code == 200
 
     @pytest.mark.parametrize("path", ["/openapi.json", "/docs"])
-    def test_docs_open_when_no_key_configured(self, path):
+    def test_docs_open_when_no_key_configured(self, path, monkeypatch):
         """Keyless local use is unchanged — the middleware no-ops without a key."""
+        monkeypatch.delenv("OPENJARVIS_API_KEY", raising=False)
         app = _make_app("")
         with TestClient(app) as c:
             assert c.get(path).status_code == 200
@@ -141,3 +143,59 @@ class TestApiDocsAreGated:
         app = _make_app("oj_sk_test123")
         with TestClient(app) as c:
             assert c.get("/health").status_code == 200
+
+
+class TestTrustedHostMiddlewareSecurity:
+    """Verify localhost Host validation, pytest testserver, and ALLOWED_HOSTS."""
+
+    @staticmethod
+    def _create_test_app(**kwargs):
+        from unittest.mock import MagicMock
+
+        from openjarvis.core.config import JarvisConfig
+        from openjarvis.server.app import create_app
+
+        engine = MagicMock(engine_id="mock")
+        engine.health.return_value = True
+        engine.list_models.return_value = ["test-model"]
+        cfg = JarvisConfig()
+        cfg.analytics.enabled = False
+        cfg.traces.enabled = False
+        return create_app(engine, "test-model", config=cfg, **kwargs)
+
+    def test_rejects_untrusted_host_even_under_pytest(self):
+        client = TestClient(self._create_test_app())
+        assert client.get("/health").status_code == 200
+        assert (
+            client.get("/health", headers={"Host": "evil.example.com"}).status_code
+            == 400
+        )
+
+    def test_allows_configurable_allowed_hosts_and_rejects_wildcard(self, monkeypatch):
+        monkeypatch.delenv("OPENJARVIS_ALLOWED_HOSTS", raising=False)
+        monkeypatch.setenv("ALLOWED_HOSTS", "*, assistant.local")
+        client = TestClient(self._create_test_app())
+        assert (
+            client.get("/health", headers={"Host": "assistant.local"}).status_code
+            == 200
+        )
+        assert (
+            client.get("/health", headers={"Host": "evil.example.com"}).status_code
+            == 400
+        )
+        # Explicit env list does not inject testserver silently
+        assert client.get("/health", headers={"Host": "testserver"}).status_code == 400
+
+    def test_production_defaults_reject_testserver_when_not_in_pytest(
+        self, monkeypatch
+    ):
+        import sys
+
+        monkeypatch.delenv("OPENJARVIS_ALLOWED_HOSTS", raising=False)
+        monkeypatch.delenv("ALLOWED_HOSTS", raising=False)
+        monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+        monkeypatch.delitem(sys.modules, "pytest", raising=False)
+
+        client = TestClient(self._create_test_app())
+        assert client.get("/health", headers={"Host": "localhost"}).status_code == 200
+        assert client.get("/health", headers={"Host": "testserver"}).status_code == 400

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import time
-from typing import TYPE_CHECKING, Iterable, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
 from openjarvis.connectors._stubs import Attachment, Document
 from openjarvis.connectors.chunker import SemanticChunker
@@ -113,6 +113,25 @@ class IngestionPipeline:
             return None, ""
         return emb, self._embedder.model_version
 
+    def _embed_chunks_batch(
+        self, contents: list[str]
+    ) -> list[tuple[Optional[bytes], str]]:
+        """Batch-embed *contents* via ``embed_batch`` when available."""
+        if self._embedder is None or not contents:
+            return [(None, "")] * len(contents)
+        embed_batch = getattr(self._embedder, "embed_batch", None)
+        if callable(embed_batch):
+            try:
+                embs = embed_batch(contents)
+                ver = getattr(self._embedder, "model_version", "")
+                if len(embs) == len(contents):
+                    return [
+                        (emb, ver) if emb is not None else (None, "") for emb in embs
+                    ]
+            except Exception:
+                pass
+        return [self._embed_chunk(c) for c in contents]
+
     def _extract_attachment_text(self, att: Attachment) -> str:
         """Extract text from an attachment.
 
@@ -137,7 +156,12 @@ class IngestionPipeline:
     # Public API
     # ------------------------------------------------------------------
 
-    def ingest(self, documents: Iterable[Document]) -> int:
+    def ingest(
+        self,
+        documents: Iterable[Document],
+        *,
+        on_progress: Optional[Callable[[int], None]] = None,
+    ) -> int:
         """Ingest an iterable of documents into the knowledge store.
 
         Duplicate ``doc_id`` values within a call are skipped. Documents
@@ -227,8 +251,12 @@ class IngestionPipeline:
                     continue
                 self._store.delete(doc.doc_id)
 
-            for chunk in chunks:
-                embedding_bytes, embedding_version = self._embed_chunk(chunk.content)
+            body_embeddings = self._embed_chunks_batch(
+                [chunk.content for chunk in chunks]
+            )
+            for chunk, (embedding_bytes, embedding_version) in zip(
+                chunks, body_embeddings
+            ):
                 self._store.store(
                     content=chunk.content,
                     source=doc.source,
@@ -283,10 +311,12 @@ class IngestionPipeline:
                         # chunk_index) constraint while still letting them share
                         # a parent doc_id for dedup and blob linkage.
                         att_source_id = f"{source_id}#{att.filename}"
-                        for chunk in att_chunks:
-                            embedding_bytes, embedding_version = self._embed_chunk(
-                                chunk.content
-                            )
+                        att_embeddings = self._embed_chunks_batch(
+                            [chunk.content for chunk in att_chunks]
+                        )
+                        for chunk, (embedding_bytes, embedding_version) in zip(
+                            att_chunks, att_embeddings
+                        ):
                             self._store.store(
                                 content=chunk.content,
                                 source=doc.source,
@@ -311,6 +341,8 @@ class IngestionPipeline:
                             chunks_stored += 1
 
             seen_doc_ids.add(doc.doc_id)
+            if on_progress is not None:
+                on_progress(chunks_stored)
 
         return chunks_stored
 

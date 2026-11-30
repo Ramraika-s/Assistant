@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -28,7 +29,7 @@ _MANAGED_SHUTDOWN_DRAIN_SECONDS = 10.0
 
 
 def _run_one_time_migrations() -> None:
-    """Execute idempotent one-time local DB cleanups tracked in ``.assistant/.migrations.json``."""
+    """Run idempotent local DB cleanups tracked in ``.migrations.json``."""
     import json
 
     from openjarvis.core.paths import get_config_dir
@@ -203,6 +204,12 @@ def create_app(
         Optional JarvisConfig for other settings.
     """
     original_engine = engine
+    try:
+        from openjarvis.server.assistant_routes import _inject_cloud_env_from_files
+
+        _inject_cloud_env_from_files()
+    except Exception as exc:
+        logger.debug("Cloud keys startup load skipped: %s", exc)
     security_enabled = config is not None and getattr(
         getattr(config, "security", None), "enabled", False
     )
@@ -457,9 +464,16 @@ def create_app(
         from openjarvis.server.api_routes import _read_retrieval_toml_overrides
 
         app.state.fact_store = LocalFactStore()
+        fact_source = (
+            memory_service
+            if memory_service is not None
+            and hasattr(memory_service, "list_facts")
+            and not app.state.fact_store.list()
+            else app.state.fact_store
+        )
         retriever = UnifiedRetriever(
             memory_store=memory_backend,
-            fact_store=app.state.fact_store,
+            fact_store=fact_source,
         )
         overrides = _read_retrieval_toml_overrides()
         if overrides:
@@ -530,7 +544,9 @@ def create_app(
     app.include_router(router)
     app.include_router(dashboard_router)
     app.include_router(comparison_router)
-    app.include_router(create_connectors_router())
+    app.include_router(
+        create_connectors_router(event_hub=getattr(app.state, "event_hub", None))
+    )
     app.include_router(create_digest_router())
     app.include_router(upload_router)
     app.include_router(research_router)
@@ -574,7 +590,10 @@ def create_app(
     # Outermost DNS-rebinding protection via Host header validation.
     from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-    _env_hosts = os.environ.get("OPENJARVIS_ALLOWED_HOSTS", "").strip()
+    _env_hosts = (
+        os.environ.get("OPENJARVIS_ALLOWED_HOSTS", "").strip()
+        or os.environ.get("ALLOWED_HOSTS", "").strip()
+    )
     if allowed_hosts is not None:
         _hosts = [h.strip() for h in allowed_hosts if h.strip() and h.strip() != "*"]
     elif _env_hosts:
@@ -583,6 +602,10 @@ def create_app(
         ]
     else:
         _hosts = ["127.0.0.1", "localhost", "[::1]"]
+        # Starlette's TestClient sends Host: testserver; allow it only under pytest
+        # so production deployments stay locked to localhost unless configured.
+        if os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules:
+            _hosts.append("testserver")
     if not _hosts:
         _hosts = ["127.0.0.1", "localhost", "[::1]"]
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=_hosts)

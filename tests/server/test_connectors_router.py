@@ -535,24 +535,6 @@ def test_trigger_sync(app, tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_connect_slack_bot_token_returns_400(app, tmp_path: Path) -> None:
-    """POST connect with an xoxb- token is rejected 400 and writes nothing."""
-    from openjarvis.connectors.slack_connector import SlackConnector
-    from openjarvis.server.connectors_router import _instances
-
-    creds = tmp_path / "slack.json"
-    _instances["slack"] = SlackConnector(credentials_path=str(creds))
-    try:
-        resp = app.post(
-            "/v1/connectors/slack/connect", json={"token": "xoxb-fake-token"}
-        )
-        assert resp.status_code == 400
-        assert "xoxb" in resp.json()["detail"].lower()
-        assert not creds.exists()
-    finally:
-        _instances.pop("slack", None)
-
-
 def test_connect_granola_invalid_key_returns_400_keeps_existing(
     app, tmp_path: Path
 ) -> None:

@@ -36,7 +36,8 @@ def parse_allowed_chat_ids(raw: Any) -> List[str]:
         parts = [p.strip() for p in str(raw or "").split(",") if p.strip()]
     if not parts:
         raise ValueError(
-            "allowed_chat_ids is required and must contain at least one numeric Telegram chat ID"
+            "allowed_chat_ids is required and must contain at least one numeric "
+            "Telegram chat ID"
         )
     invalid = [p for p in parts if not re.fullmatch(r"-?\d+", p)]
     if invalid:
@@ -578,7 +579,7 @@ class TelegramChannel(BaseChannel):
 
 
 class TelegramUnifiedBridge:
-    """Routes incoming Telegram messages through the unified chat + retrieval pipeline."""
+    """Routes incoming Telegram messages via unified chat + retrieval."""
 
     def __init__(self, app: Any, channel: TelegramChannel) -> None:
         self._app = app
@@ -607,7 +608,7 @@ class TelegramUnifiedBridge:
             return []
 
     def handle_incoming_sync(self, cm: ChannelMessage) -> None:
-        """Callback registered on TelegramChannel.on_message() (runs in poller thread)."""
+        """Callback registered on TelegramChannel.on_message() (poller thread)."""
         hub = getattr(self._app.state, "event_hub", None)
         loop = getattr(hub, "_loop", None) if hub is not None else None
         if loop is not None and not loop.is_closed():
@@ -665,7 +666,11 @@ class TelegramUnifiedBridge:
                 listing = (
                     "\n".join(f"- {m}" for m in models[:20]) or "(no models discovered)"
                 )
-                reply = f"Current model: {current}\n\nAvailable models:\n{listing}\n\nUse /model <id> to switch."
+                reply = (
+                    f"Current model: {current}\n\n"
+                    f"Available models:\n{listing}\n\n"
+                    "Use /model <id> to switch."
+                )
             else:
                 updated = store.update_conversation(conv_id, model_id=arg)
                 if hub is not None and updated is not None:
@@ -758,10 +763,26 @@ class TelegramUnifiedBridge:
             except Exception:  # noqa: BLE001
                 pass
 
+            gate = None
             try:
-                result = await asyncio.to_thread(
-                    engine.generate, llm_msgs, model=chosen_model
-                )
+                from openjarvis.engine.llamacpp_launcher import get_llamacpp_launcher
+                from openjarvis.server.routes import _is_local_llama_request
+
+                if _is_local_llama_request(engine, chosen_model):
+                    gate = get_llamacpp_launcher().stream_gate
+            except Exception:  # noqa: BLE001
+                gate = None
+
+            try:
+                if gate is not None:
+                    async with gate.chat_stream():
+                        result = await asyncio.to_thread(
+                            engine.generate, llm_msgs, model=chosen_model
+                        )
+                else:
+                    result = await asyncio.to_thread(
+                        engine.generate, llm_msgs, model=chosen_model
+                    )
                 reply_text = (
                     result.get("content", "")
                     if isinstance(result, dict)

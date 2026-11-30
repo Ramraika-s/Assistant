@@ -864,6 +864,7 @@ export function SyncStatusDisplay({
 function DataSourcesSection() {
   const cachedConnectors = useAppStore((s) => s.cachedConnectors);
   const setCachedConnectors = useAppStore((s) => s.setCachedConnectors);
+  const indexingProgress = useAppStore((s) => s.indexingProgress);
   const connectors = cachedConnectors ?? [];
   const isFirstLoad = cachedConnectors === null;
   const [syncStatuses, setSyncStatuses] = useState<Record<string, SyncStatus>>({});
@@ -919,6 +920,46 @@ function DataSourcesSection() {
       return () => clearInterval(interval);
     }
   }, [connectors, loadSyncStatuses]);
+
+  useEffect(() => {
+    const entries = Object.entries(indexingProgress);
+    if (entries.length === 0) return;
+    let shouldRefresh = false;
+    setSyncStatuses((prev) => {
+      const next = { ...prev };
+      for (const [cid, prog] of entries) {
+        const prevEntry = prev[cid];
+        const rawState = prog.state as string;
+        const normalizedState: SyncStatus['state'] =
+          rawState === 'complete' || rawState === 'cancelled'
+            ? 'idle'
+            : prog.state;
+        if (
+          rawState === 'complete' ||
+          rawState === 'cancelled' ||
+          rawState === 'error'
+        ) {
+          if (prevEntry?.state === 'syncing' || prevEntry?.state === 'stopping') {
+            shouldRefresh = true;
+          }
+        }
+        next[cid] = {
+          state: normalizedState,
+          items_synced: prog.items_synced ?? prevEntry?.items_synced ?? 0,
+          items_total: prog.items_total ?? prevEntry?.items_total ?? 0,
+          new_items_synced: prog.new_items_synced ?? prevEntry?.new_items_synced ?? null,
+          last_sync: prog.last_sync ?? prevEntry?.last_sync ?? null,
+          oldest_item_date: prog.oldest_item_date ?? prevEntry?.oldest_item_date ?? null,
+          error: prog.error ?? null,
+        };
+      }
+      return next;
+    });
+    if (shouldRefresh) {
+      void loadConnectors();
+      void loadSyncStatuses();
+    }
+  }, [indexingProgress, loadConnectors, loadSyncStatuses]);
 
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const [connectStage, setConnectStage] = useState<string>('');

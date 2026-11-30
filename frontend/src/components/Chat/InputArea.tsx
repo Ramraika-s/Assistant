@@ -621,6 +621,7 @@ export function InputArea() {
       );
       if (accumulatedContent.trim()) {
         appendServerMessage(convId, {
+          id: assistantMsg.id,
           role: 'assistant',
           content: accumulatedContent,
           model_id: selectedModel,

@@ -31,13 +31,14 @@ _DEFAULT_SYSTEM_PROMPT = (
 
 _OPERATIONS_SYSTEM_PROMPT = (
     "You maintain a list of durable, long-term facts about the user. "
-    "Given the existing remembered facts (each with an id) and recent conversation turns, "
+    "Given the existing remembered facts (each with an id) and recent turns, "
     "decide what to ADD, UPDATE, or leave unchanged (NOOP). "
-    "Only record stable user preferences, identity, goals, ongoing projects, constraints, "
-    "or relationships. Ignore transient task details and assistant self-descriptions.\n\n"
+    "Only record stable user preferences, identity, goals, projects, constraints, "
+    "or relationships. Ignore transient details and assistant descriptions.\n\n"
     "Respond with ONLY a JSON array of objects, each with:\n"
     '  {"op": "ADD", "text": "<short fact under 200 chars>"}\n'
-    '  {"op": "UPDATE", "id": "<existing_fact_id>", "text": "<updated fact under 200 chars>"}\n'
+    '  {"op": "UPDATE", "id": "<existing_fact_id>", '
+    '"text": "<updated fact under 200 chars>"}\n'
     '  {"op": "NOOP", "id": "<existing_fact_id>", "text": "<unchanged fact>"}\n'
     "If nothing new or changed is worth remembering, respond with []."
 )

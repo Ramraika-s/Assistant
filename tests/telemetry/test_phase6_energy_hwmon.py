@@ -1,4 +1,4 @@
-"""Phase 6 tests: LinuxHwmonEnergyMonitor, RAPL permission skip, leaf-engine & cloud skip,
+"""Phase 6 tests: LinuxHwmonEnergyMonitor, RAPL permission skip, leaf-engine skip,
 task_type='chat' filtering, and /v1/telemetry/energy."""
 
 from __future__ import annotations
@@ -255,3 +255,67 @@ def test_telemetry_energy_endpoint_filters_chat_and_positive_energy(tmp_path: Pa
     assert data["cpu_temp_c"] == 61.5
     assert data["gpu_temp_c"] == 54.2
     assert data["sensor_label"] == "APU PPT (hwmon)"
+
+
+def test_real_multi_engine_leaf_resolution_and_stats_vs_energy(tmp_path: Path):
+    from openjarvis.engine.multi import MultiEngine
+
+    hwmon, ps, _amd, _k10, _bat = _make_fake_sysfs(tmp_path)
+    mon = LinuxHwmonEnergyMonitor(hwmon_base=hwmon, power_supply_base=ps)
+    db_path = tmp_path / "telemetry.db"
+    tstore = TelemetryStore(db_path, batch_size=1, flush_interval_seconds=0)
+    bus = EventBus(record_history=True)
+    bus.subscribe(EventType.TELEMETRY_RECORD, lambda e: tstore.record(e.data["record"]))
+
+    local_leaf = MagicMock(engine_id="llamacpp", is_cloud=False)
+    local_leaf.list_models.return_value = ["qwen3-4b.gguf"]
+    local_leaf.generate.return_value = {
+        "content": "local ok",
+        "usage": {"prompt_tokens": 10, "completion_tokens": 20},
+    }
+
+    nim_leaf = MagicMock(engine_id="nim", is_cloud=True)
+    nim_leaf.list_models.return_value = ["meta/llama-3.3-70b-instruct"]
+    nim_leaf.generate.return_value = {
+        "content": "nim ok",
+        "usage": {"prompt_tokens": 15, "completion_tokens": 25},
+    }
+
+    multi = MultiEngine([("llamacpp", local_leaf), ("nim", nim_leaf)])
+    inst = InstrumentedEngine(multi, bus, energy_monitor=mon)
+
+    with patch.object(mon, "sample", wraps=mon.sample) as sample_spy:
+        inst.generate([Message(role=Role.USER, content="local")], model="qwen3-4b.gguf")
+        assert sample_spy.call_count == 1
+        inst.generate(
+            [Message(role=Role.USER, content="cloud")],
+            model="meta/llama-3.3-70b-instruct",
+        )
+        assert sample_spy.call_count == 1
+
+    recs = [
+        e.data["record"]
+        for e in bus.history
+        if e.event_type == EventType.TELEMETRY_RECORD
+    ]
+    assert [r.engine for r in recs] == ["llamacpp", "nim"]
+    assert recs[0].energy_joules >= 0.0
+    assert recs[0].energy_method == "hwmon_polling"
+    assert recs[1].energy_joules == 0.0
+    assert recs[1].energy_method == ""
+    tstore.close()
+    mon.close()
+
+    app = FastAPI()
+    app.include_router(telemetry_router)
+    cfg = MagicMock()
+    cfg.telemetry.db_path = str(db_path)
+    app.state.config = cfg
+    app.state.session_start = time.time() - 60.0
+
+    client = TestClient(app, base_url="http://127.0.0.1")
+    stats = client.get("/v1/telemetry/stats").json()
+    energy = client.get("/v1/telemetry/energy?scope=all").json()
+    assert stats["total_requests"] == 2
+    assert stats["total_tokens"] == 70
+    assert energy["total_requests"] == 1

@@ -239,6 +239,15 @@ def serve(
     # so availability checks and tool instances see the same environment.
     inject_credentials()
 
+    # Load user-saved API keys from .assistant/cloud-keys.env on cold boot
+    # without overriding keys already defined in process env or repo .env.
+    try:
+        from openjarvis.server.assistant_routes import _inject_cloud_env_from_files
+
+        _inject_cloud_env_from_files()
+    except Exception as exc:
+        logger.debug("Cloud keys startup load skipped: %s", exc)
+
     config = load_config()
 
     # Resolve host/port from CLI args or config
@@ -280,9 +289,14 @@ def serve(
             )
 
             _launcher = get_llamacpp_launcher()
-            if not _launcher.is_reachable() and _launcher._binary.is_file() and _launcher.list_local_models():
+            if (
+                not _launcher.is_reachable()
+                and _launcher._binary.is_file()
+                and _launcher.list_local_models()
+            ):
+                first_model = _launcher.list_local_models()[0]
                 console.print(
-                    f"  Local llama.cpp: [cyan]bootstrapping {_launcher.list_local_models()[0]}[/cyan] "
+                    f"  Local llama.cpp: [cyan]bootstrapping {first_model}[/cyan] "
                     f"(preset={_launcher.context_preset})"
                 )
             bootstrap_default_llamacpp(
@@ -360,28 +374,7 @@ def serve(
         except Exception as exc:
             logger.debug("Cloud engine init failed: %s", exc)
 
-    # Wrap engine with InstrumentedEngine for telemetry recording
-    try:
-        from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
-
-        energy_mon = None
-        try:
-            from openjarvis.telemetry.energy_monitor import create_energy_monitor
-
-            energy_mon = create_energy_monitor()
-            if energy_mon is not None:
-                console.print(
-                    f"  Energy: [cyan]{energy_mon.vendor().value}[/cyan] "
-                    f"({energy_mon.energy_method()})"
-                )
-        except Exception as exc:
-            logger.debug("Energy monitor creation failed: %s", exc)
-
-        engine = InstrumentedEngine(engine, bus, energy_monitor=energy_mon)
-    except Exception as exc:
-        logger.debug("Engine instrumentation failed: %s", exc)
-
-    # Discover models
+    # Discover models across all configured backends before wrapping with telemetry
     all_engines = discover_engines(config)
     all_models = discover_models(all_engines)
     for ek, model_ids in all_models.items():
@@ -404,6 +397,29 @@ def serve(
         engine_name = "multi"
         all_models[engine_name] = engine.list_models()
         merge_discovered_models(engine_name, all_models[engine_name])
+
+    # Wrap the composite/selected engine with InstrumentedEngine AFTER MultiEngine
+    # construction so every leaf backend (llamacpp, nim, cloud, etc.) records
+    # telemetry with accurate leaf-engine attribution.
+    try:
+        from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+
+        energy_mon = None
+        try:
+            from openjarvis.telemetry.energy_monitor import create_energy_monitor
+
+            energy_mon = create_energy_monitor()
+            if energy_mon is not None:
+                console.print(
+                    f"  Energy: [cyan]{energy_mon.vendor().value}[/cyan] "
+                    f"({energy_mon.energy_method()})"
+                )
+        except Exception as exc:
+            logger.debug("Energy monitor creation failed: %s", exc)
+
+        engine = InstrumentedEngine(engine, bus, energy_monitor=energy_mon)
+    except Exception as exc:
+        logger.debug("Engine instrumentation failed: %s", exc)
 
     # Resolve model
     configured_model = (
@@ -773,9 +789,15 @@ def serve(
         except (FileNotFoundError, ImportError):
             pass
 
-    from openjarvis.server.auth_middleware import check_bind_safety, ensure_local_api_key
+    from openjarvis.server.auth_middleware import (
+        check_bind_safety,
+        ensure_local_api_key,
+    )
 
-    if not api_key and _os.environ.get("OPENJARVIS_ALLOW_UNAUTHENTICATED_LOCAL", "") != "1":
+    if (
+        not api_key
+        and _os.environ.get("OPENJARVIS_ALLOW_UNAUTHENTICATED_LOCAL", "") != "1"
+    ):
         api_key = ensure_local_api_key()
     check_bind_safety(bind_host, api_key=api_key)
 

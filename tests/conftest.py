@@ -23,9 +23,11 @@ import pytest
 _MISSING = object()
 _ORIGINAL_OPENJARVIS_HOME = os.environ.get("OPENJARVIS_HOME", _MISSING)
 _ORIGINAL_OPENJARVIS_CONFIG = os.environ.get("OPENJARVIS_CONFIG", _MISSING)
+_ORIGINAL_OPENJARVIS_API_KEY = os.environ.get("OPENJARVIS_API_KEY", _MISSING)
 _TEST_HOME = Path(tempfile.mkdtemp(prefix="openjarvis-test-home-"))
 _TEST_HOME_CLEANED = False
 os.environ["OPENJARVIS_HOME"] = str(_TEST_HOME)
+os.environ.pop("OPENJARVIS_API_KEY", None)
 # An explicit config path takes precedence inside load_config(). It may point
 # at a developer's real file even when OPENJARVIS_HOME is isolated, so remove
 # it before config.py and its import-time constants are initialized.
@@ -77,6 +79,10 @@ def _cleanup_test_home() -> None:
         os.environ.pop("OPENJARVIS_CONFIG", None)
     else:
         os.environ["OPENJARVIS_CONFIG"] = str(_ORIGINAL_OPENJARVIS_CONFIG)
+    if _ORIGINAL_OPENJARVIS_API_KEY is _MISSING:
+        os.environ.pop("OPENJARVIS_API_KEY", None)
+    else:
+        os.environ["OPENJARVIS_API_KEY"] = str(_ORIGINAL_OPENJARVIS_API_KEY)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
@@ -117,6 +123,8 @@ def _isolated_openjarvis_home(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setenv("OPENJARVIS_HOME", str(_TEST_HOME))
     monkeypatch.delenv("OPENJARVIS_CONFIG", raising=False)
+    if _ORIGINAL_OPENJARVIS_API_KEY is _MISSING:
+        monkeypatch.delenv("OPENJARVIS_API_KEY", raising=False)
     load_config.cache_clear()
     yield
     load_config.cache_clear()

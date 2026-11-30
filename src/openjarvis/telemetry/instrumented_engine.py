@@ -97,20 +97,73 @@ class InstrumentedEngine(InferenceEngine):
         self._publishes_events = True
 
     def _resolve_leaf_engine_id(self, model: str) -> str:
-        """Resolve the leaf engine ID through MultiEngine wrappers (e.g. llamacpp vs nim)."""
+        """Resolve leaf engine ID through MultiEngine wrappers (llamacpp vs nim)."""
         inner = self._inner
         base_id = getattr(inner, "engine_id", "unknown")
         if base_id == "multi":
             try:
+                key_for = getattr(inner, "engine_key_for", None)
+                if callable(key_for) and model:
+                    resolved_key = key_for(model)
+                    if isinstance(resolved_key, str) and resolved_key:
+                        return resolved_key
                 resolve_fn = getattr(inner, "_resolve", None)
                 if callable(resolve_fn) and model:
                     leaf = resolve_fn(model)
-                    leaf_id = getattr(leaf, "engine_id", None) if leaf is not None else None
+                    leaf_id = (
+                        getattr(leaf, "engine_id", None) if leaf is not None else None
+                    )
                     if isinstance(leaf_id, str) and leaf_id:
                         return leaf_id
+                model_key_map = getattr(inner, "_model_key_map", None)
+                if isinstance(model_key_map, dict) and model in model_key_map:
+                    return str(model_key_map[model])
                 model_map = getattr(inner, "_model_map", None)
                 if isinstance(model_map, dict) and model in model_map:
-                    return str(model_map[model])
+                    target = model_map[model]
+                    target_id = getattr(target, "engine_id", None)
+                    return (
+                        str(target_id)
+                        if isinstance(target_id, str) and target_id
+                        else str(target)
+                    )
+                engines = getattr(inner, "_engines", None)
+                if isinstance(engines, list) and model:
+                    keys = {k for k, _ in engines}
+                    m_low = model.strip().lower()
+                    if m_low.startswith(
+                        (
+                            "openai:",
+                            "anthropic:",
+                            "gemini:",
+                            "openrouter:",
+                            "minimax:",
+                            "deepseek:",
+                            "atlascloud:",
+                            "cloud:",
+                        )
+                    ):
+                        if "cloud" in keys:
+                            return "cloud"
+                        if "nim" in keys:
+                            return "nim"
+                    if m_low.startswith("nim:") and "nim" in keys:
+                        return "nim"
+                    if "/" in model and not m_low.endswith(".gguf"):
+                        if "cloud" in keys and m_low.split("/", 1)[0] in (
+                            "openai",
+                            "anthropic",
+                            "google",
+                            "openrouter",
+                            "minimax",
+                            "deepseek",
+                            "atlascloud",
+                        ):
+                            return "cloud"
+                        if "nim" in keys:
+                            return "nim"
+                        if "cloud" in keys:
+                            return "cloud"
             except Exception:  # noqa: BLE001
                 pass
         return str(base_id)
@@ -121,8 +174,28 @@ class InstrumentedEngine(InferenceEngine):
         if eid in _CLOUD_ENGINE_IDS:
             return False
         m = (model or "").strip().lower()
-        if m.startswith(("nim:", "cloud:", "openai:", "anthropic:", "openrouter:", "gemini:")):
+        if m.startswith(
+            (
+                "nim:",
+                "cloud:",
+                "openai:",
+                "anthropic:",
+                "openrouter:",
+                "gemini:",
+                "deepseek:",
+                "minimax:",
+                "atlascloud:",
+            )
+        ):
             return False
+        if eid in ("multi", "unknown", "") and model:
+            try:
+                from openjarvis.server.cloud_router import is_cloud_model
+
+                if is_cloud_model(model):
+                    return False
+            except Exception:  # noqa: BLE001
+                pass
         return True
 
     def generate(

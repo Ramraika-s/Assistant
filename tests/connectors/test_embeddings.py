@@ -10,16 +10,20 @@ from openjarvis.connectors import embeddings
 def test_default_embedder_returns_instance_when_available(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(embeddings.OllamaEmbedder, "is_available", lambda self: True)
+    from openjarvis.engine.retrieval_daemons import Qwen3EmbeddingClient
+
+    monkeypatch.setattr(Qwen3EmbeddingClient, "is_available", lambda self: True)
     emb = embeddings.default_embedder()
-    assert isinstance(emb, embeddings.OllamaEmbedder)
-    assert emb.model_version == f"ollama:{embeddings.DEFAULT_EMBED_MODEL}"
+    assert isinstance(emb, Qwen3EmbeddingClient)
+    assert "qwen3" in emb.model_version
 
 
 def test_default_embedder_returns_none_when_unreachable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(embeddings.OllamaEmbedder, "is_available", lambda self: False)
+    from openjarvis.engine.retrieval_daemons import Qwen3EmbeddingClient
+
+    monkeypatch.setattr(Qwen3EmbeddingClient, "is_available", lambda self: False)
     assert embeddings.default_embedder() is None
 
 

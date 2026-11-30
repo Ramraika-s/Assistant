@@ -171,3 +171,31 @@ def test_assistant_settings_and_memory_config_patch(tmp_path: Path, monkeypatch)
     assert body["extract_turn_threshold"] == 6
     assert body["extract_minutes_threshold"] == 10
     retriever_mock.apply_config.assert_called_once()
+
+
+def test_cold_boot_loads_cloud_keys_env_without_overriding_dotenv(
+    tmp_path: Path, monkeypatch
+):
+    from openjarvis.server.app import create_app
+
+    assistant_dir = tmp_path / ".assistant"
+    assistant_dir.mkdir()
+    (tmp_path / ".env").write_text("OPENAI_API_KEY=from-dotenv\n", encoding="utf-8")
+    (assistant_dir / "cloud-keys.env").write_text(
+        "OPENAI_API_KEY=from-cloud-keys\nNIM_API_KEY=nvapi-coldboot\nDEEPSEEK_API_KEY=ds-coldboot\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("OPENJARVIS_HOME", str(assistant_dir))
+    monkeypatch.setattr("openjarvis.core.env_loader.find_repo_root", lambda: tmp_path)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("NIM_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+    mock_engine = MagicMock(engine_id="llamacpp")
+    mock_engine.list_models.return_value = ["qwen3-4b.gguf"]
+    create_app(mock_engine, "qwen3-4b.gguf")
+
+    assert os.environ.get("OPENAI_API_KEY") == "from-dotenv"
+    assert os.environ.get("NIM_API_KEY") == "nvapi-coldboot"
+    assert os.environ.get("DEEPSEEK_API_KEY") == "ds-coldboot"

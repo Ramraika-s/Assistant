@@ -146,7 +146,7 @@ class ObsidianConnector(BaseConnector):
         return ""
 
     def connect_path(self, path: str) -> None:
-        """Validate *path* as an existing vault directory and persist to disk (0o600)."""
+        """Validate *path* as an existing vault directory and save it (0o600)."""
         raw = (path or "").strip()
         if not raw:
             raise ValueError("An Obsidian vault directory path is required")

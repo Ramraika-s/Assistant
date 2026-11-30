@@ -103,7 +103,9 @@ class _SpyMemoryService:
 
 
 class TestMemoryServiceWiring:
-    def test_non_streaming_completion_feeds_memory(self):
+    """Chat completions never trigger silent per-turn MemoryService extraction."""
+
+    def test_non_streaming_completion_skips_silent_memory(self):
         engine = _make_engine(content="remembered reply")
         spy = _SpyMemoryService()
         app = create_app(
@@ -122,9 +124,9 @@ class TestMemoryServiceWiring:
             },
         )
         assert resp.status_code == 200
-        assert spy.submissions == [("I like jazz", "remembered reply")]
+        assert spy.submissions == []
 
-    def test_agent_completion_feeds_memory(self):
+    def test_agent_completion_skips_silent_memory(self):
         engine = _make_engine()
         agent = _make_agent(content="agent reply")
         spy = _SpyMemoryService()
@@ -145,9 +147,9 @@ class TestMemoryServiceWiring:
             },
         )
         assert resp.status_code == 200
-        assert spy.submissions == [("remember this", "agent reply")]
+        assert spy.submissions == []
 
-    def test_non_streaming_completion_publishes_completed_exchange(self):
+    def test_non_streaming_completion_skips_exchange_completed_event(self):
         bus = EventBus(record_history=True)
         engine = _make_engine(content="event reply")
         app = create_app(engine, "test-model", bus=bus, config=_test_config())
@@ -165,11 +167,9 @@ class TestMemoryServiceWiring:
         events = [
             e for e in bus.history if e.event_type == EventType.CHAT_EXCHANGE_COMPLETED
         ]
-        assert len(events) == 1
-        assert events[0].data["user_text"] == "publish this"
-        assert events[0].data["assistant_text"] == "event reply"
+        assert events == []
 
-    def test_streaming_completion_feeds_memory_without_bus(self):
+    def test_streaming_completion_skips_silent_memory(self):
         engine = _make_engine()
         spy = _SpyMemoryService()
         app = create_app(
@@ -191,9 +191,9 @@ class TestMemoryServiceWiring:
 
         assert resp.status_code == 200
         assert "data:" in resp.text
-        assert spy.submissions == [("stream remember", "Hello world")]
+        assert spy.submissions == []
 
-    def test_streaming_completion_publishes_completed_exchange(self):
+    def test_streaming_completion_skips_exchange_completed_event(self):
         bus = EventBus(record_history=True)
         engine = _make_engine()
         app = create_app(engine, "test-model", bus=bus, config=_test_config())
@@ -213,9 +213,7 @@ class TestMemoryServiceWiring:
         events = [
             e for e in bus.history if e.event_type == EventType.CHAT_EXCHANGE_COMPLETED
         ]
-        assert len(events) == 1
-        assert events[0].data["user_text"] == "stream event"
-        assert events[0].data["assistant_text"] == "Hello world"
+        assert events == []
 
     def test_no_memory_service_is_noop(self):
         engine = _make_engine()
@@ -739,8 +737,10 @@ class TestChatCompletions:
             delta = data.get("choices", [{}])[0].get("delta", {})
             content += delta.get("content") or ""
 
+        from openjarvis.security.workspace_policy import get_workspace_policy
+
         assert content == "README fixture contents"
-        assert executions == ["README.md"]
+        assert executions == [str(get_workspace_policy().resolve_path("README.md"))]
         assert engine.generate.call_count == 2
 
     def test_streaming_with_tools_emits_tool_calls_and_bypasses_agent(self):

@@ -80,6 +80,8 @@ def connector():
 
 
 def test_is_connected(connector):
+    assert connector.is_connected() is False
+    connector.connect()
     assert connector.is_connected() is True
 
 
@@ -118,7 +120,9 @@ def test_sync_yields_top_five(connector):
     assert third.url is None
 
 
-def test_disconnect_is_noop(connector):
-    """Disconnect should succeed without error."""
-    connector.disconnect()
+def test_disconnect_clears_connection_state(connector):
+    """Disconnect should opt out Hacker News and persist disconnected state."""
+    connector.connect()
     assert connector.is_connected() is True
+    connector.disconnect()
+    assert connector.is_connected() is False

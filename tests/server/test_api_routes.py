@@ -171,10 +171,8 @@ class TestAgentRoutes:
 
 
 class TestMemoryRoutes:
-    # 503 is the documented response when the native ``openjarvis_rust``
-    # extension is absent from the venv (see TestMemoryRustMissing below).
-    # These tests are only asserting "the route is wired up", so a backend
-    # that cannot be built is tolerated the same way a 500 is.
+    """Memory routes use pure-Python SQLiteMemory without requiring openjarvis_rust."""
+
     _BACKEND_OPTIONAL = (200, 500, 503)
 
     def test_blocking_memory_handlers_use_starlette_threadpool(self):
@@ -185,7 +183,6 @@ class TestMemoryRoutes:
     def test_search(self):
         client = TestClient(_make_app())
         resp = client.post("/v1/memory/search", json={"query": "test"})
-        # May fail if SQLite not set up, that's ok
         assert resp.status_code in self._BACKEND_OPTIONAL
 
     def test_stats(self):
@@ -194,15 +191,11 @@ class TestMemoryRoutes:
         assert resp.status_code in self._BACKEND_OPTIONAL
 
 
-class TestMemoryRustMissing:
-    """Regression for #502: when the native ``openjarvis_rust`` extension is
-    missing from the serving venv, memory ops must surface a CLEAR, ACTIONABLE
-    error — never the misleading "Failed to index path" or a 200 silent no-op.
-    """
+class TestMemoryPurePythonFallback:
+    """When native ``openjarvis_rust`` is absent, memory routes use SQLiteMemory."""
 
     @staticmethod
     def _client(monkeypatch):
-        # Force the same failure mode as a venv without the compiled extension.
         def _boom():
             raise ImportError("No module named 'openjarvis_rust'")
 
@@ -211,35 +204,29 @@ class TestMemoryRustMissing:
         monkeypatch.setattr(bridge, "get_rust_module", _boom)
         return TestClient(_make_app())
 
-    def test_store_is_not_a_silent_noop(self, monkeypatch):
+    def test_store_uses_sqlite_when_rust_missing(self, monkeypatch):
         client = self._client(monkeypatch)
         resp = client.post("/v1/memory/store", json={"content": "hi"})
-        # Must NOT return the old 200 {"status":"stored","note":"no backend..."}.
-        assert resp.status_code == 503
-        detail = resp.json()["detail"]
-        assert "openjarvis_rust" in detail
-        assert "maturin develop" in detail
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "stored"
 
-    def test_index_surfaces_actionable_detail(self, monkeypatch, tmp_path):
+    def test_index_uses_sqlite_when_rust_missing(self, monkeypatch, tmp_path):
         (tmp_path / "note.txt").write_text("hello world some content here")
+        monkeypatch.delenv("OPENJARVIS_WORKSPACE", raising=False)
         client = self._client(monkeypatch)
         resp = client.post("/v1/memory/index", json={"path": str(tmp_path)})
-        assert resp.status_code == 503
-        detail = resp.json()["detail"]
-        # The frontend reads this `detail`; it must point at the real cause,
-        # not blame the indexed path.
-        assert "openjarvis_rust" in detail
-        assert detail != "Failed to index path"
-        assert detail != "No memory backend available"
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "indexed"
+        assert data["chunks_indexed"] >= 1
 
-    def test_config_reports_unavailable(self, monkeypatch):
+    def test_config_reports_available_without_rust(self, monkeypatch):
         client = self._client(monkeypatch)
         resp = client.get("/v1/memory/config")
         assert resp.status_code == 200
         data = resp.json()
-        # Must not falsely report a healthy backend when none could be built.
-        assert data["available"] is False
-        assert "openjarvis_rust" in (data["detail"] or "")
+        assert data["available"] is True
+        assert data["detail"] is None
 
 
 class TestBudgetRoutes:

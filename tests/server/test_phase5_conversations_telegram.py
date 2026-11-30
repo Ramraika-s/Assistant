@@ -209,7 +209,7 @@ def test_telegram_bridge_commands_and_archive_mirror_gating(tmp_path: Path):
         == "nim:llama-3.3-70b"
     )
 
-    # /new flips old thread to telegram_active=0 (keeping external_chat_id) and opens new thread
+    # /new flips old thread to telegram_active=0 and opens a fresh thread
     asyncio.run(
         bridge.handle_incoming_async(
             ChannelMessage(
@@ -246,3 +246,173 @@ def test_telegram_bridge_commands_and_archive_mirror_gating(tmp_path: Path):
     assert r.status_code == 200
     mock_ch.send_chunked_sync.assert_called_once_with("42", "💻 You: Hello from laptop")
     store.close()
+
+
+def test_llama_stream_gate_and_batch_indexing_progress(tmp_path: Path, monkeypatch):
+    import time
+
+    from openjarvis.connectors._stubs import Document
+    from openjarvis.connectors.pipeline import IngestionPipeline
+    from openjarvis.connectors.store import KnowledgeStore
+    from openjarvis.engine.llamacpp_launcher import LlamaStreamGate
+    from openjarvis.server.connectors_router import create_connectors_router
+    from openjarvis.server.conversation_routes import (
+        run_fact_extraction_for_conversation,
+    )
+    from openjarvis.server.conversation_store import ConversationStore
+
+    # 1. IngestionPipeline batches via embed_batch (never single-chunk embed)
+    kdb = tmp_path / "knowledge.db"
+    with KnowledgeStore(db_path=str(kdb)) as kstore:
+        mock_embedder = MagicMock()
+        mock_embedder.model_version = "qwen3-embed:0.6b"
+        mock_embedder.embed_batch.return_value = [b"\x00\x00\x80\x3f" * 4]
+        pipe = IngestionPipeline(store=kstore, embedder=mock_embedder)
+        pipe.ingest(
+            [
+                Document(
+                    doc_id="doc1",
+                    title="T",
+                    content="hello batched world",
+                    source="local_files",
+                    doc_type="note",
+                )
+            ]
+        )
+        mock_embedder.embed_batch.assert_called_once_with(["hello batched world"])
+        mock_embedder.embed.assert_not_called()
+
+    # 2. connectors_router emits indexing_progress onto ConversationEventHub
+    hub = ConversationEventHub()
+    router_events = []
+    monkeypatch.setattr(hub, "publish_threadsafe", lambda ev: router_events.append(ev))
+    conn_router = create_connectors_router(event_hub=hub)
+    assert conn_router is not None
+
+    # 3. run_fact_extraction_for_conversation uses gate.background_extraction()
+    #    and waits while a chat_stream() is active
+    monkeypatch.setenv("OPENJARVIS_HOME", str(tmp_path))
+    cstore = ConversationStore(tmp_path / "conversations.db")
+    conv = cstore.create_conversation(title="Gate test", model_id="qwen3-4b.gguf")
+    cstore.add_message(conv["id"], "user", "My name is Shivam.")
+    cstore.add_message(conv["id"], "assistant", "Noted.")
+
+    app = FastAPI()
+    app.state.conversation_store = cstore
+    app.state.event_hub = hub
+    mock_engine = MagicMock(engine_id="llamacpp")
+    mock_engine.generate.return_value = {
+        "content": '[{"op": "ADD", "text": "User name is Shivam"}]'
+    }
+    app.state.engine = mock_engine
+    gate = LlamaStreamGate()
+    mock_launcher = MagicMock()
+    mock_launcher.stream_gate = gate
+
+    order: list[str] = []
+
+    async def _run_gate_check():
+        with patch(
+            "openjarvis.engine.llamacpp_launcher.get_llamacpp_launcher",
+            return_value=mock_launcher,
+        ):
+
+            async def _stream_holder():
+                async with gate.chat_stream():
+                    order.append("stream_enter")
+                    await asyncio.sleep(0.05)
+                    order.append("stream_exit")
+
+            async def _extract_runner():
+                await asyncio.sleep(0.01)
+                res = await run_fact_extraction_for_conversation(app, conv["id"])
+                order.append("extract_done")
+                return res
+
+            _, ext_res = await asyncio.gather(_stream_holder(), _extract_runner())
+            assert ext_res["added"] == 1
+
+    asyncio.run(_run_gate_check())
+    assert order == ["stream_enter", "stream_exit", "extract_done"]
+
+    # 4. routes._handle_stream + TelegramUnifiedBridge acquire gate.chat_stream()
+    from openjarvis.server.models import ChatCompletionRequest, ChatMessage
+    from openjarvis.server.routes import _handle_stream
+
+    stream_gate_calls = []
+
+    class _RecordingGate:
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def chat_stream(self):
+            stream_gate_calls.append("enter")
+            try:
+                yield
+            finally:
+                stream_gate_calls.append("exit")
+
+    rec_launcher = MagicMock()
+    rec_launcher.stream_gate = _RecordingGate()
+
+    async def _run_bridge_and_stream():
+        with patch(
+            "openjarvis.engine.llamacpp_launcher.get_llamacpp_launcher",
+            return_value=rec_launcher,
+        ):
+            # a) Telegram bridge turn
+            mock_ch2 = MagicMock()
+            app.state.unified_retriever = None
+            app.state.model = "qwen3-4b.gguf"
+            bridge = TelegramUnifiedBridge(app, mock_ch2)
+            await bridge.handle_incoming_async(
+                ChannelMessage(
+                    channel="telegram",
+                    sender="99",
+                    content="hello gate",
+                    conversation_id="99",
+                )
+            )
+            # b) routes._handle_stream local turn
+            local_eng = MagicMock(engine_id="llamacpp", is_cloud=False)
+            local_eng.list_models.return_value = ["qwen3-4b.gguf"]
+
+            async def _tok_stream(*_a, **_kw):
+                yield "hi"
+
+            local_eng.stream = _tok_stream
+            req = ChatCompletionRequest(
+                model="qwen3-4b.gguf",
+                messages=[ChatMessage(role="user", content="ping")],
+                stream=True,
+            )
+            resp = await _handle_stream(local_eng, "qwen3-4b.gguf", req)
+            chunks = [chunk async for chunk in resp.body_iterator]
+            assert any("hi" in str(c) for c in chunks)
+
+    asyncio.run(_run_bridge_and_stream())
+    assert stream_gate_calls == ["enter", "exit", "enter", "exit"]
+
+    # 5. connectors_router /sync pushes indexing_progress onto ConversationEventHub
+    conn_app = FastAPI()
+    conn_app.include_router(conn_router)
+    router_events.clear()
+    with (
+        patch("openjarvis.connectors.embeddings.default_embedder", return_value=None),
+        TestClient(conn_app, base_url="http://127.0.0.1") as tclient,
+    ):
+        # Connect hackernews (local mocked sync) and verify indexing_progress events
+        with patch(
+            "openjarvis.connectors.hackernews._hn_top_story_ids", return_value=[]
+        ):
+            r_conn = tclient.post("/v1/connectors/hackernews/connect", json={})
+            assert r_conn.status_code == 200
+            for _ in range(40):
+                if any(e.get("state") == "complete" for e in router_events):
+                    break
+                time.sleep(0.05)
+    assert any(
+        e.get("type") == "indexing_progress" and e.get("connector_id") == "hackernews"
+        for e in router_events
+    )
+    cstore.close()

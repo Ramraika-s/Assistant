@@ -38,7 +38,7 @@ _CLOUD_KEY_ENV_NAMES = (
 class ModelSelectRequest(BaseModel):
     provider: str = Field(
         default="auto",
-        description="'llamacpp' (local), 'nim' (NVIDIA NIM), 'cloud' (cloud APIs), or 'auto'",
+        description="'llamacpp' (local), 'nim' (NIM), 'cloud' (API), or 'auto'",
     )
     model: str = Field(..., description="Local .gguf filename or cloud model ID")
     context_preset: Optional[str] = Field(
@@ -445,7 +445,7 @@ async def patch_assistant_settings(body: AssistantSettingsPatch) -> Dict[str, An
 
 @router.get("/models")
 async def list_assistant_models() -> Dict[str, Any]:
-    """List local GGUF models, all configured cloud API models, and active context state."""
+    """List local GGUF models, configured cloud API models, and context state."""
     launcher = get_llamacpp_launcher()
     st = launcher.status()
     providers = _collect_configured_cloud_providers()
@@ -508,11 +508,12 @@ def _unwrap_engine(outer: Any) -> tuple[Any, str | None, Any]:
 
 
 def _inject_cloud_env_from_files() -> None:
-    """Populate process env from repo ``.env`` and ``cloud-keys.env`` when missing."""
-    from openjarvis.core.env_loader import load_repo_dotenv
+    """Populate cloud keys from repo ``.env`` and ``cloud-keys.env`` when missing."""
     from openjarvis.server.cloud_router import _load_keys
 
-    load_repo_dotenv()
+    for dk, dv in _repo_dotenv_keys().items():
+        if dk in _WRITABLE_CLOUD_KEYS and dv and not os.environ.get(dk):
+            os.environ[dk] = dv
     for key, val in _load_keys().items():
         if val and not os.environ.get(key):
             os.environ[key] = val
@@ -752,9 +753,13 @@ async def select_assistant_model(
 
 @router.post("/context")
 async def set_context_preset(body: ContextPresetRequest) -> Dict[str, Any]:
-    """Update local context window preset (low/medium/high/extra_high) or report 'adequate' for cloud."""
+    """Update local context preset (low..extra_high) or 'adequate' for cloud."""
     if body.provider.strip().lower() != "llamacpp":
-        return {"provider": body.provider, "preset": "adequate", "context_tokens": None}
+        return {
+            "provider": body.provider,
+            "preset": "adequate",
+            "context_tokens": None,
+        }
     launcher = get_llamacpp_launcher()
     try:
         res = await launcher.async_set_context_preset(body.preset)
@@ -813,7 +818,9 @@ def compact_messages(
 
     summary_msg = {
         "role": "system",
-        "content": f"[Compacted context from {len(older)} earlier messages]\n{summary_text}",
+        "content": (
+            f"[Compacted context from {len(older)} earlier messages]\n{summary_text}"
+        ),
     }
     compacted = [*system_msgs, summary_msg, *recent]
     return {
@@ -842,7 +849,10 @@ async def compact_conversation(
             [
                 Message(
                     role=Role.SYSTEM,
-                    content="Summarize the earlier conversation concisely, preserving key facts, file paths, and decisions.",
+                    content=(
+                        "Summarize the earlier conversation concisely, "
+                        "preserving key facts, file paths, and decisions."
+                    ),
                 ),
                 Message(role=Role.USER, content=transcript[:12000]),
             ],
