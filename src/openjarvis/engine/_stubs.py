@@ -28,6 +28,7 @@ class StreamChunk:
     """
 
     content: Optional[str] = None
+    reasoning: Optional[str] = None
     tool_calls: Optional[List[Dict[str, Any]]] = None
     finish_reason: Optional[str] = None
     usage: Optional[Dict[str, Any]] = None

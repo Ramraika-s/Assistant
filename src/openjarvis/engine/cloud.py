@@ -419,7 +419,9 @@ class CloudEngine(InferenceEngine):
     def __init__(self) -> None:
         self._openai_client: Any = None
         self._anthropic_client: Any = None
+        self._anthropic_http_key: Optional[str] = None
         self._google_client: Any = None
+        self._google_http_key: Optional[str] = None
         self._openrouter_client: Any = None
         self._atlascloud_client: Any = None
         self._minimax_client: Any = None
@@ -437,13 +439,14 @@ class CloudEngine(InferenceEngine):
                 self._openai_client = openai.OpenAI()
             except ImportError:
                 pass
-        if os.environ.get("ANTHROPIC_API_KEY"):
+        anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
+        if anthropic_key:
             try:
                 import anthropic
 
                 self._anthropic_client = anthropic.Anthropic()
             except ImportError:
-                pass
+                self._anthropic_http_key = anthropic_key
         gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get(
             "GOOGLE_API_KEY"
         )
@@ -453,7 +456,7 @@ class CloudEngine(InferenceEngine):
 
                 self._google_client = genai.Client(api_key=gemini_key)
             except ImportError:
-                pass
+                self._google_http_key = gemini_key
         openrouter_key = os.environ.get("OPENROUTER_API_KEY")
         if openrouter_key:
             try:
@@ -755,7 +758,8 @@ class CloudEngine(InferenceEngine):
         max_tokens: int,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        if self._anthropic_client is None:
+        http_key = getattr(self, "_anthropic_http_key", None)
+        if self._anthropic_client is None and not http_key:
             raise EngineConnectionError(
                 "Anthropic client not available — set "
                 "ANTHROPIC_API_KEY and install "
@@ -797,6 +801,66 @@ class CloudEngine(InferenceEngine):
                     "type": "tool",
                     "name": "json_output",
                 }
+
+        if self._anthropic_client is None and http_key:
+            body: Dict[str, Any] = {
+                "model": model,
+                "messages": chat_msgs,
+                "max_tokens": max_tokens,
+            }
+            if not model.startswith(_ANTHROPIC_FIXED_SAMPLING_PREFIXES):
+                body["temperature"] = temperature
+            if system_text:
+                body["system"] = system_text
+            if "tools" in create_kwargs:
+                body["tools"] = create_kwargs["tools"]
+            if "tool_choice" in create_kwargs:
+                body["tool_choice"] = create_kwargs["tool_choice"]
+            t0 = time.monotonic()
+            resp_http = httpx.post(
+                "https://api.anthropic.com/v1/messages",
+                json=body,
+                headers={
+                    "x-api-key": http_key,
+                    "anthropic-version": "2023-06-01",
+                    "Content-Type": "application/json",
+                },
+                timeout=120.0,
+            )
+            resp_http.raise_for_status()
+            elapsed = time.monotonic() - t0
+            data = resp_http.json()
+            content_parts: list[str] = []
+            tool_calls: list[Dict[str, Any]] = []
+            for block in data.get("content", []):
+                if block.get("type") == "tool_use" and block.get("id"):
+                    tool_calls.append(
+                        {
+                            "id": block["id"],
+                            "name": block.get("name", ""),
+                            "arguments": json.dumps(block.get("input") or {}),
+                        }
+                    )
+                elif block.get("type") == "text" and block.get("text"):
+                    content_parts.append(block["text"])
+            usage_d = data.get("usage", {})
+            pt = usage_d.get("input_tokens", 0)
+            ct = usage_d.get("output_tokens", 0)
+            out: Dict[str, Any] = {
+                "content": "\n".join(content_parts),
+                "usage": {
+                    "prompt_tokens": pt,
+                    "completion_tokens": ct,
+                    "total_tokens": pt + ct,
+                },
+                "model": data.get("model", model),
+                "finish_reason": data.get("stop_reason") or "stop",
+                "cost_usd": estimate_cost(model, pt, ct),
+                "ttft": elapsed,
+            }
+            if tool_calls:
+                out["tool_calls"] = tool_calls
+            return out
 
         t0 = time.monotonic()
         resp = self._anthropic_client.messages.create(**create_kwargs)
@@ -872,6 +936,80 @@ class CloudEngine(InferenceEngine):
 
         return result
 
+    def _build_google_http_payload(
+        self,
+        messages: Sequence[Message],
+        *,
+        temperature: float,
+        max_tokens: int,
+        tools: Any = None,
+        response_format: Any = None,
+    ) -> Dict[str, Any]:
+        system_text = ""
+        contents: List[Dict[str, Any]] = []
+        for m in messages:
+            if m.role.value == "system":
+                system_text = m.content
+            elif m.role.value == "tool":
+                fn_resp_part = {
+                    "function_response": {
+                        "name": m.name or "unknown",
+                        "response": {"result": m.content},
+                    }
+                }
+                if (
+                    contents
+                    and contents[-1]["role"] == "user"
+                    and contents[-1]["parts"]
+                    and "function_response" in contents[-1]["parts"][-1]
+                ):
+                    contents[-1]["parts"].append(fn_resp_part)
+                else:
+                    contents.append({"role": "user", "parts": [fn_resp_part]})
+            elif m.role.value == "assistant" and m.tool_calls:
+                parts: List[Dict[str, Any]] = []
+                if m.content:
+                    parts.append({"text": m.content})
+                for tc in m.tool_calls:
+                    args = tc.arguments
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except (json.JSONDecodeError, TypeError):
+                            args = {"input": args}
+                    parts.append(
+                        {
+                            "function_call": {
+                                "name": tc.name,
+                                "args": args if isinstance(args, dict) else {},
+                            }
+                        }
+                    )
+                contents.append({"role": "model", "parts": parts})
+            elif m.role.value == "assistant":
+                contents.append({"role": "model", "parts": [{"text": m.content}]})
+            else:
+                contents.append({"role": "user", "parts": [{"text": m.content}]})
+        payload: Dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": {
+                "temperature": temperature,
+                "maxOutputTokens": max_tokens,
+            },
+        }
+        if system_text:
+            payload["systemInstruction"] = {"parts": [{"text": system_text}]}
+        if tools:
+            payload["tools"] = [{"function_declarations": _convert_tools_to_google(tools)}]
+        if response_format is not None:
+            from openjarvis.engine._stubs import ResponseFormat
+
+            if isinstance(response_format, ResponseFormat):
+                payload["generationConfig"]["responseMimeType"] = "application/json"
+                if response_format.schema:
+                    payload["generationConfig"]["responseSchema"] = response_format.schema
+        return payload
+
     def _generate_google(
         self,
         messages: Sequence[Message],
@@ -881,12 +1019,65 @@ class CloudEngine(InferenceEngine):
         max_tokens: int,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        if self._google_client is None:
+        http_key = getattr(self, "_google_http_key", None)
+        if self._google_client is None and not http_key:
             raise EngineConnectionError(
                 "Google client not available — set "
                 "GEMINI_API_KEY or GOOGLE_API_KEY and install "
                 "openjarvis[inference-google]"
             )
+        if self._google_client is None and http_key:
+            raw_tools = kwargs.pop("tools", None)
+            response_format = kwargs.pop("response_format", None)
+            payload = self._build_google_http_payload(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tools=raw_tools,
+                response_format=response_format,
+            )
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent?key={http_key}"
+            )
+            t0 = time.monotonic()
+            resp_http = httpx.post(url, json=payload, timeout=120.0)
+            resp_http.raise_for_status()
+            elapsed = time.monotonic() - t0
+            data = resp_http.json()
+            text_parts: list[str] = []
+            tool_calls: list[Dict[str, Any]] = []
+            for cand in data.get("candidates", []):
+                for part in cand.get("content", {}).get("parts", []):
+                    if part.get("functionCall"):
+                        fc = part["functionCall"]
+                        tool_calls.append(
+                            {
+                                "id": f"google_{fc.get('name', 'tool')}",
+                                "name": fc.get("name", ""),
+                                "arguments": json.dumps(fc.get("args") or {}),
+                            }
+                        )
+                    elif part.get("text"):
+                        text_parts.append(part["text"])
+            usage_m = data.get("usageMetadata", {})
+            pt = usage_m.get("promptTokenCount", 0)
+            ct = usage_m.get("candidatesTokenCount", 0)
+            out: Dict[str, Any] = {
+                "content": "".join(text_parts),
+                "usage": {
+                    "prompt_tokens": pt,
+                    "completion_tokens": ct,
+                    "total_tokens": pt + ct,
+                },
+                "model": model,
+                "finish_reason": "tool_calls" if tool_calls else "stop",
+                "cost_usd": estimate_cost(model, pt, ct),
+                "ttft": elapsed,
+            }
+            if tool_calls:
+                out["tool_calls"] = tool_calls
+            return out
         # Build contents from messages, converting tool roles for Gemini
         system_text = ""
         contents: List[Dict[str, Any]] = []
@@ -1430,8 +1621,20 @@ class CloudEngine(InferenceEngine):
         max_tokens: int,
         **kwargs: Any,
     ) -> AsyncIterator[str]:
-        if self._anthropic_client is None:
+        http_key = getattr(self, "_anthropic_http_key", None)
+        if self._anthropic_client is None and not http_key:
             raise EngineConnectionError("Anthropic client not available")
+        if self._anthropic_client is None and http_key:
+            async for chunk in self._stream_full_anthropic(
+                messages,
+                model=model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                **kwargs,
+            ):
+                if chunk.content:
+                    yield chunk.content
+            return
         system_text = ""
         chat_msgs: List[Dict[str, Any]] = []
         for m in messages:
@@ -1462,8 +1665,20 @@ class CloudEngine(InferenceEngine):
         max_tokens: int,
         **kwargs: Any,
     ) -> AsyncIterator[str]:
-        if self._google_client is None:
+        http_key = getattr(self, "_google_http_key", None)
+        if self._google_client is None and not http_key:
             raise EngineConnectionError("Google client not available")
+        if self._google_client is None and http_key:
+            async for chunk in self._stream_full_google(
+                messages,
+                model=model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                **kwargs,
+            ):
+                if chunk.content:
+                    yield chunk.content
+            return
         system_text = ""
         contents: List[Dict[str, Any]] = []
         for m in messages:
@@ -1501,8 +1716,80 @@ class CloudEngine(InferenceEngine):
         **kwargs: Any,
     ) -> AsyncIterator[StreamChunk]:
         """Stream Google text and function-call parts as full chunks."""
-        if self._google_client is None:
+        http_key = getattr(self, "_google_http_key", None)
+        if self._google_client is None and not http_key:
             raise EngineConnectionError("Google client not available")
+        if self._google_client is None and http_key:
+            tools = kwargs.pop("tools", None)
+            payload = self._build_google_http_payload(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tools=tools,
+            )
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:streamGenerateContent?alt=sse&key={http_key}"
+            )
+            tool_call_count = 0
+            stream_id = uuid.uuid4().hex
+            final_usage: Dict[str, Any] | None = None
+            async with httpx.AsyncClient(timeout=180.0) as client:
+                async with client.stream("POST", url, json=payload) as resp:
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        raw_data = line[6:].strip()
+                        if not raw_data or raw_data == "[DONE]":
+                            continue
+                        try:
+                            chunk = json.loads(raw_data)
+                        except json.JSONDecodeError:
+                            continue
+                        usage_m = chunk.get("usageMetadata")
+                        if isinstance(usage_m, dict):
+                            pt = usage_m.get("promptTokenCount") or 0
+                            ct = usage_m.get("candidatesTokenCount") or 0
+                            final_usage = {
+                                "prompt_tokens": pt,
+                                "completion_tokens": ct,
+                                "total_tokens": pt + ct,
+                            }
+                        candidates = chunk.get("candidates") or []
+                        parts = (
+                            candidates[0].get("content", {}).get("parts", [])
+                            if candidates
+                            else []
+                        )
+                        calls: List[Dict[str, Any]] = []
+                        for part in parts:
+                            if part.get("thought") and part.get("text"):
+                                yield StreamChunk(reasoning=part["text"])
+                            elif part.get("text"):
+                                yield StreamChunk(content=part["text"])
+                            if part.get("functionCall"):
+                                fc = part["functionCall"]
+                                idx = tool_call_count
+                                tool_call_count += 1
+                                calls.append(
+                                    {
+                                        "index": idx,
+                                        "id": f"google_{stream_id}_{idx}",
+                                        "type": "function",
+                                        "function": {
+                                            "name": fc.get("name", ""),
+                                            "arguments": json.dumps(fc.get("args") or {}),
+                                        },
+                                    }
+                                )
+                        if calls:
+                            yield StreamChunk(tool_calls=calls)
+            yield StreamChunk(
+                finish_reason="tool_calls" if tool_call_count else "stop",
+                usage=final_usage,
+            )
+            return
 
         system_text = ""
         contents: List[Dict[str, Any]] = []
@@ -1864,6 +2151,11 @@ class CloudEngine(InferenceEngine):
                 continue
             delta = choice.delta
             content = delta.content if delta else None
+            reasoning = (
+                (getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None))
+                if delta
+                else None
+            )
             tool_calls = None
             if delta and delta.tool_calls:
                 tool_calls = [
@@ -1880,9 +2172,10 @@ class CloudEngine(InferenceEngine):
                     for tc in delta.tool_calls
                 ]
             finish = choice.finish_reason
-            if content or tool_calls or finish:
+            if content or reasoning or tool_calls or finish:
                 yield StreamChunk(
                     content=content,
+                    reasoning=reasoning,
                     tool_calls=tool_calls,
                     finish_reason=finish,
                 )
@@ -1897,7 +2190,8 @@ class CloudEngine(InferenceEngine):
         **kwargs: Any,
     ) -> AsyncIterator[StreamChunk]:
         """Yield StreamChunks from an Anthropic streaming response."""
-        if self._anthropic_client is None:
+        http_key = getattr(self, "_anthropic_http_key", None)
+        if self._anthropic_client is None and not http_key:
             raise EngineConnectionError("Anthropic client not available")
         system_text, chat_msgs = self._prepare_anthropic_messages(messages)
         create_kwargs: Dict[str, Any] = {
@@ -1914,6 +2208,90 @@ class CloudEngine(InferenceEngine):
         if raw_tools:
             create_kwargs["tools"] = _convert_tools_to_anthropic(raw_tools)
         kwargs.pop("tool_choice", None)
+
+        if self._anthropic_client is None and http_key:
+            body: Dict[str, Any] = {
+                "model": model,
+                "messages": chat_msgs,
+                "max_tokens": max_tokens,
+                "stream": True,
+            }
+            if not model.startswith(_ANTHROPIC_FIXED_SAMPLING_PREFIXES):
+                body["temperature"] = temperature
+            if system_text:
+                body["system"] = system_text
+            if "tools" in create_kwargs:
+                body["tools"] = create_kwargs["tools"]
+            tool_index = -1
+            async with httpx.AsyncClient(timeout=180.0) as client:
+                async with client.stream(
+                    "POST",
+                    "https://api.anthropic.com/v1/messages",
+                    json=body,
+                    headers={
+                        "x-api-key": http_key,
+                        "anthropic-version": "2023-06-01",
+                        "Content-Type": "application/json",
+                    },
+                ) as resp:
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        try:
+                            event = json.loads(line[6:].strip())
+                        except json.JSONDecodeError:
+                            continue
+                        etype = event.get("type")
+                        if etype == "content_block_start":
+                            block = event.get("content_block") or {}
+                            if block.get("type") == "tool_use":
+                                tool_index += 1
+                                yield StreamChunk(
+                                    tool_calls=[
+                                        {
+                                            "index": tool_index,
+                                            "id": block.get("id", ""),
+                                            "function": {
+                                                "name": block.get("name", ""),
+                                                "arguments": "",
+                                            },
+                                        }
+                                    ]
+                                )
+                        elif etype == "content_block_delta":
+                            delta = event.get("delta") or {}
+                            dtype = delta.get("type")
+                            if dtype == "text_delta" and delta.get("text"):
+                                yield StreamChunk(content=delta["text"])
+                            elif dtype == "thinking_delta" and delta.get("thinking"):
+                                yield StreamChunk(reasoning=delta["thinking"])
+                            elif dtype == "input_json_delta":
+                                yield StreamChunk(
+                                    tool_calls=[
+                                        {
+                                            "index": tool_index,
+                                            "function": {
+                                                "arguments": delta.get("partial_json", "")
+                                            },
+                                        }
+                                    ]
+                                )
+                        elif etype == "message_delta":
+                            stop_reason = (event.get("delta") or {}).get("stop_reason")
+                            finish = (
+                                "tool_calls" if stop_reason == "tool_use" else "stop"
+                            )
+                            usage_d = event.get("usage")
+                            usage = (
+                                {
+                                    "completion_tokens": usage_d.get("output_tokens", 0),
+                                }
+                                if isinstance(usage_d, dict)
+                                else None
+                            )
+                            yield StreamChunk(finish_reason=finish, usage=usage)
+            return
 
         with self._anthropic_client.messages.stream(**create_kwargs) as stream:
             tool_index = -1
@@ -1935,6 +2313,8 @@ class CloudEngine(InferenceEngine):
                     delta = event.delta
                     if delta.type == "text_delta":
                         yield StreamChunk(content=delta.text)
+                    elif delta.type == "thinking_delta":
+                        yield StreamChunk(reasoning=getattr(delta, "thinking", None))
                     elif delta.type == "input_json_delta":
                         yield StreamChunk(
                             tool_calls=[
@@ -2004,9 +2384,9 @@ class CloudEngine(InferenceEngine):
         models: List[str] = []
         if self._openai_client is not None:
             models.extend(_OPENAI_MODELS)
-        if self._anthropic_client is not None:
+        if self._anthropic_client is not None or getattr(self, "_anthropic_http_key", None):
             models.extend(_ANTHROPIC_MODELS)
-        if self._google_client is not None:
+        if self._google_client is not None or getattr(self, "_google_http_key", None):
             models.extend(_GOOGLE_MODELS)
         if self._openrouter_client is not None:
             models.extend(_OPENROUTER_POPULAR)
@@ -2044,9 +2424,9 @@ class CloudEngine(InferenceEngine):
         if _is_deepseek_model(model):
             return self._deepseek_client
         if _is_anthropic_model(model):
-            return self._anthropic_client
+            return self._anthropic_client or getattr(self, "_anthropic_http_key", None)
         if _is_google_model(model):
-            return self._google_client
+            return self._google_client or getattr(self, "_google_http_key", None)
         if _is_openai_model(model):
             return self._openai_client
         return None
@@ -2068,7 +2448,9 @@ class CloudEngine(InferenceEngine):
         return (
             self._openai_client is not None
             or self._anthropic_client is not None
+            or bool(getattr(self, "_anthropic_http_key", None))
             or self._google_client is not None
+            or bool(getattr(self, "_google_http_key", None))
             or self._openrouter_client is not None
             or self._atlascloud_client is not None
             or self._minimax_client is not None

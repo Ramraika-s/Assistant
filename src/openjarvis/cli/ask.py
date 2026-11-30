@@ -849,6 +849,14 @@ def ask(
 
     wall_start = time.monotonic() if enable_profile else None
 
+    # Load repo-local .env before config/engine resolution so LLAMA_* and cloud keys work
+    try:
+        from openjarvis.core.env_loader import load_repo_dotenv
+
+        load_repo_dotenv()
+    except Exception:
+        pass
+
     # Load config
     config = load_config()
 
@@ -930,6 +938,19 @@ def ask(
     # -m flag or the configured default; when neither is set we leave it None
     # and a model is chosen per-engine below.
     selection_model = model_name or config.intelligence.default_model or None
+    from openjarvis.engine._discovery import get_engine as _real_get_engine
+
+    if get_engine is _real_get_engine and effective_engine_key in (None, "llamacpp"):
+        try:
+            from openjarvis.engine.llamacpp_launcher import bootstrap_default_llamacpp
+
+            bootstrap_default_llamacpp(
+                selection_model,
+                engine_key=effective_engine_key,
+                default_engine=config.engine.default,
+            )
+        except Exception as exc:
+            logger.debug("Default llama-server bootstrap skipped: %s", exc)
     resolved = get_engine(config, effective_engine_key, model=selection_model)
     if resolved is None:
         console.print(
@@ -1088,25 +1109,32 @@ def ask(
 
     # Agent mode (treat empty-string `--agent ""` as explicit opt-out)
     if agent_name:
+        from openjarvis.cli._stream_display import stream_agent_to_terminal
+
         parsed_tools = resolve_tool_names(
             tool_names,
             getattr(config.tools, "enabled", None),
             getattr(config.agent, "tools", None),
         )
         try:
-            result = _run_agent(
-                agent_name,
-                query_text,
-                engine,
-                model_name,
-                parsed_tools,
-                config,
-                bus,
-                temperature,
-                max_tokens,
-                capability_policy=sec.capability_policy,
-                rate_limiter=getattr(sec, "rate_limiter", None),
-                memory_files_config=effective_mf,
+            result, did_stream = stream_agent_to_terminal(
+                lambda: _run_agent(
+                    agent_name,
+                    query_text,
+                    engine,
+                    model_name,
+                    parsed_tools,
+                    config,
+                    bus,
+                    temperature,
+                    max_tokens,
+                    capability_policy=sec.capability_policy,
+                    rate_limiter=getattr(sec, "rate_limiter", None),
+                    memory_files_config=effective_mf,
+                ),
+                console=console,
+                bus=bus,
+                stream=(not no_stream and not output_json),
             )
         except EngineContextLengthError as exc:
             # Not a reachability problem — pointing the user at server/host
@@ -1136,7 +1164,7 @@ def ask(
                     indent=2,
                 )
             )
-        else:
+        elif not did_stream:
             click.echo(result.content)
 
         if enable_profile:
@@ -1202,13 +1230,27 @@ def ask(
                 break
 
     # Generate (InstrumentedEngine handles telemetry + energy recording)
+    from openjarvis.cli._stream_display import stream_engine_to_terminal
+
+    did_stream = False
     try:
-        with console.status("[bold green]Generating...[/bold green]"):
-            result = engine.generate(
+        if no_stream or output_json:
+            with console.status("[bold green]Generating...[/bold green]"):
+                result = engine.generate(
+                    messages,
+                    model=model_name,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+        else:
+            result, did_stream = stream_engine_to_terminal(
+                engine,
                 messages,
                 model=model_name,
+                console=console,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                stream=True,
             )
     except EngineContextLengthError as exc:
         # Not a reachability problem — pointing the user at server/host
@@ -1223,7 +1265,7 @@ def ask(
     # Output
     if output_json:
         click.echo(json_mod.dumps(result, indent=2))
-    else:
+    elif not did_stream:
         click.echo(result.get("content", ""))
 
     if enable_profile:

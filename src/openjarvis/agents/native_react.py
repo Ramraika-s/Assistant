@@ -133,6 +133,7 @@ class NativeReActAgent(ToolUsingAgent):
     """ReAct agent: Thought -> Action -> Observation loop."""
 
     agent_id = "native_react"
+    _stream_raw_tokens = False
     _default_temperature = 0.7
     _default_max_tokens = 1024
     _default_max_turns = 10

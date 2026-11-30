@@ -119,6 +119,7 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  reasoning?: string;
   timestamp: number;
   toolCalls?: ToolCallInfo[];
   researchTraces?: ResearchSearchTrace[];
@@ -153,6 +154,7 @@ export interface StreamState {
   elapsedMs: number;
   activeToolCalls: ToolCallInfo[];
   content: string;
+  reasoning?: string;
 }
 
 // --- API Types ---

@@ -270,6 +270,48 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
             # rich streaming never stalls the event loop and honours ``timeout``.
             client = self._get_async_client()
             async with client.stream("POST", url, json=payload) as resp:
+                # Some local GGUF templates return 400 when OpenAI tool
+                # schemas are passed; retry once without tools (mirroring
+                # ``generate()``).
+                if resp.status_code == 400 and "tools" in payload:
+                    await resp.aread()
+                    retry_payload = dict(payload)
+                    retry_payload.pop("tools", None)
+                    retry_payload.pop("tool_choice", None)
+                    async with client.stream("POST", url, json=retry_payload) as retry_resp:
+                        if not retry_resp.is_success:
+                            await retry_resp.aread()
+                            self._raise_stream_http_error(
+                                retry_resp.status_code, retry_resp.text
+                            )
+                        async for line in retry_resp.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            data_str = line[len("data:") :].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            choice = (chunk.get("choices") or [{}])[0]
+                            delta = choice.get("delta") or {}
+                            finish = choice.get("finish_reason")
+                            content = delta.get("content")
+                            reasoning = delta.get("reasoning_content") or delta.get(
+                                "reasoning"
+                            )
+                            tool_calls = delta.get("tool_calls")
+                            usage = chunk.get("usage")
+                            if content or reasoning or tool_calls or finish or usage:
+                                yield StreamChunk(
+                                    content=content,
+                                    reasoning=reasoning,
+                                    tool_calls=tool_calls,
+                                    finish_reason=finish,
+                                    usage=usage,
+                                )
+                    return
                 # ``not is_success`` covers 3xx as well as 4xx/5xx. With
                 # ``follow_redirects`` off (the default) an unexpected redirect
                 # would otherwise fall through to ``aiter_lines`` and surface as
@@ -293,12 +335,14 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
                     delta = choice.get("delta") or {}
                     finish = choice.get("finish_reason")
                     content = delta.get("content")
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                     tool_calls = delta.get("tool_calls")
                     usage = chunk.get("usage")
 
-                    if content or tool_calls or finish or usage:
+                    if content or reasoning or tool_calls or finish or usage:
                         yield StreamChunk(
                             content=content,
+                            reasoning=reasoning,
                             tool_calls=tool_calls,
                             finish_reason=finish,
                             usage=usage,

@@ -1,0 +1,190 @@
+================================================================================
+Assistant (OpenJarvis) — Command Reference
+================================================================================
+
+Note: Prefix `jarvis ...` with `uv run` (e.g. `uv run jarvis serve`), or activate
+the virtual environment first:
+
+    source .venv/bin/activate
+
+
+--------------------------------------------------------------------------------
+1. INITIAL SETUP & ENVIRONMENT
+--------------------------------------------------------------------------------
+
+# Automated Fedora setup (.venv, .env, ./.assistant, ./workspace, ./models, Podman socket)
+./scripts/fedora-setup.sh
+
+# Or manual uv sync (dev + server + framework-comparison extras via Makefile)
+make setup
+
+# Minimal server-only install
+uv sync --extra server
+
+# Desktop / GUI extras (FastAPI, uvicorn, faster-whisper, sounddevice, etc.)
+uv sync --extra desktop
+
+# Build the Rust PyO3 extension (openjarvis_rust)
+make build
+
+# Copy environment template manually (if not using fedora-setup.sh)
+cp .env.example .env && chmod 600 .env
+
+
+--------------------------------------------------------------------------------
+2. API SERVER (FOREGROUND & DAEMON)
+--------------------------------------------------------------------------------
+
+# Start API server in foreground (auto-loads .env; lazy-starts llama-server if
+# a .gguf model exists in ./models/ and no other engine is running)
+uv run jarvis serve
+
+# Start API server bound to localhost on port 8000
+uv run jarvis serve --host 127.0.0.1 --port 8000
+
+# Override engine, model, and agent
+uv run jarvis serve --host 127.0.0.1 --port 8000 --engine llamacpp --agent orchestrator
+uv run jarvis serve --host 127.0.0.1 --port 8000 --engine ollama --model qwen3:8b --agent orchestrator
+# Supported -a/--agent values: simple, orchestrator, react, openhands
+
+# Background daemon lifecycle (logs to $OPENJARVIS_HOME/server.log or ~/.openjarvis/server.log)
+uv run jarvis start
+uv run jarvis start --host 127.0.0.1 --port 8000
+uv run jarvis status
+uv run jarvis restart
+uv run jarvis stop
+
+# Key API endpoints (default port 8000)
+#   Health check:       GET  http://127.0.0.1:8000/health
+#   Savings dashboard:  GET  http://127.0.0.1:8000/dashboard
+#   OpenAI models:      GET  http://127.0.0.1:8000/v1/models
+#   Chat completions:   POST http://127.0.0.1:8000/v1/chat/completions
+#   Assistant models:   GET  http://127.0.0.1:8000/v1/assistant/models
+#   Select model:       POST http://127.0.0.1:8000/v1/assistant/model/select
+#   Context preset:     POST http://127.0.0.1:8000/v1/assistant/context
+#   Compact messages:   POST http://127.0.0.1:8000/v1/assistant/compact
+
+
+--------------------------------------------------------------------------------
+3. WEB UI / FRONTEND (CONNECTED TO SERVER)
+--------------------------------------------------------------------------------
+
+# All-in-one root script: starts API server + Vite frontend, wires proxy & auth
+./run.sh
+./run.sh --open                         # also open the UI in the default browser
+./run.sh --api-port 8000 --frontend-port 5173
+
+# Or via OpenJarvis CLI: launch API server daemon + Vite frontend dev server
+uv run jarvis gui
+
+# Custom ports / options
+uv run jarvis gui --frontend-port 5173 --api-port 8000
+uv run jarvis gui --no-browser          # start servers without opening browser
+uv run jarvis gui --no-server           # start frontend only (connect to existing API)
+
+# Run frontend commands directly (from ./frontend)
+cd frontend
+npm install
+npm run dev                             # Vite dev server on http://localhost:5173 (proxies /v1, /health, /api -> :8000)
+npm run build                           # Builds static SPA into ../src/openjarvis/server/static/ (served by `jarvis serve`)
+npm run preview                         # Preview production build
+npm test                                # Run frontend tests (vitest run)
+
+
+--------------------------------------------------------------------------------
+4. LOCAL LLAMA.CPP SERVER
+--------------------------------------------------------------------------------
+
+# By default, `jarvis serve` lazily launches ./llama.cpp/build/bin/llama-server
+# on port 8080 (from .env LLAMA_PORT) when a .gguf model in ./models/ is selected,
+# and reaps it after LLAMA_IDLE_TIMEOUT_SECONDS (default 600s).
+# Logs go to ./.assistant/llama-server.log.
+
+# Start llama-server manually (example with model in ./models/)
+./llama.cpp/build/bin/llama-server \
+  -m ./models/Huihui-Qwen3.5-4B-abliterated.Q5_K_M.gguf \
+  -ngl 99 -c 8192 -np 1 -fa on -ctk q8_0 -ctv q8_0 -b 2048 -ub 1024 \
+  --jinja --host 127.0.0.1 --port 8080
+
+# Context presets supported via UI / API (/v1/assistant/context):
+#   low=4096, medium=8192, high=16384, extra_high=32768
+
+
+--------------------------------------------------------------------------------
+5. HOSTING OTHER LOCAL MODEL BACKENDS
+--------------------------------------------------------------------------------
+
+# Download (if needed) and serve a model with a specific backend
+uv run jarvis host qwen3:8b --backend ollama
+uv run jarvis host Qwen/Qwen3-8B --backend vllm --port 8001
+uv run jarvis host meta-llama/Llama-3-8B --backend sglang
+uv run jarvis host mlx-community/Qwen2.5-7B-4bit --backend mlx
+
+
+--------------------------------------------------------------------------------
+6. INTERACTIVE CLI, AUTH, GATEWAY & TUNNEL
+--------------------------------------------------------------------------------
+
+# Interactive chat / one-off prompt
+uv run jarvis                           # default interactive chat (or first-run setup)
+uv run jarvis chat                      # multi-turn chat REPL
+uv run jarvis ask "Your question here"  # single prompt
+
+# Diagnostics & inspection
+uv run jarvis doctor
+uv run jarvis config show
+uv run jarvis model list
+uv run jarvis agents list
+uv run jarvis tool list
+
+# API authentication keys (stored in config.toml; or set OPENJARVIS_API_KEY in .env)
+uv run jarvis auth create-key
+uv run jarvis auth revoke-key
+
+# Multi-channel gateway daemon (systemd --user / launchd)
+uv run jarvis gateway start             # foreground
+uv run jarvis gateway start --install   # install & enable user service
+uv run jarvis gateway status
+uv run jarvis gateway logs
+uv run jarvis gateway stop
+
+# Cloudflare Tunnel (exposes local server port publicly via cloudflared)
+uv run jarvis tunnel --port 8000
+uv run jarvis tunnel status
+
+
+--------------------------------------------------------------------------------
+7. DOCKER / PODMAN DEPLOYMENT
+--------------------------------------------------------------------------------
+
+# Docker Compose (OpenJarvis API server + Ollama; requires OPENJARVIS_API_KEY)
+cd deploy/docker
+cp .env.example .env                    # set OPENJARVIS_API_KEY (if present)
+export OPENJARVIS_API_KEY="$(openssl rand -hex 32)"
+docker compose up -d                    # or: podman compose up -d
+
+# GPU Compose variants
+docker compose -f deploy/docker/docker-compose.gpu.nvidia.yml up -d
+docker compose -f deploy/docker/docker-compose.gpu.rocm.yml up -d
+
+# Build and run CPU image standalone from repo root
+docker build -f deploy/docker/Dockerfile -t openjarvis:latest .
+docker run -d -e OPENJARVIS_API_KEY -p 127.0.0.1:8000:8000 openjarvis:latest
+
+
+--------------------------------------------------------------------------------
+8. DOCUMENTATION SERVER (MKDOCS)
+--------------------------------------------------------------------------------
+
+uv sync --extra docs
+uv run mkdocs serve
+
+
+--------------------------------------------------------------------------------
+9. DEVELOPMENT: TEST, LINT & FORMAT
+--------------------------------------------------------------------------------
+
+make test                               # build Rust extension + run pytest (offline/unit suite)
+make lint                               # ruff check & ruff format --check on src/ tests/
+make format                             # ruff format on src/ tests/
+uv run pytest tests/ -v                 # run full pytest suite

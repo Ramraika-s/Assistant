@@ -121,6 +121,29 @@ class LlamaCppLauncher:
             return []
         return sorted(p.name for p in self._models_dir.glob("*.gguf") if p.is_file())
 
+    def has_local_model(self, model_name: str) -> bool:
+        """Return True if *model_name* resolves to an existing ``.gguf`` under ``models/``."""
+        if not model_name:
+            return False
+        clean = Path(model_name).name
+        if not clean.endswith(".gguf"):
+            clean = f"{clean}.gguf"
+        candidate = (self._models_dir / clean).resolve()
+        return candidate.is_relative_to(self._models_dir) and candidate.is_file()
+
+    def is_reachable(self) -> bool:
+        """Return True if a ``llama-server`` is already healthy at ``host_url``."""
+        import urllib.request
+
+        req = urllib.request.Request(f"{self.host_url}/health")
+        if self._api_key:
+            req.add_header("Authorization", f"Bearer {self._api_key}")
+        try:
+            with urllib.request.urlopen(req, timeout=1.0) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
     def resolve_model_path(self, model_name: str) -> Path:
         """Resolve *model_name* safely inside ``models/`` (rejecting path traversal)."""
         clean = Path(model_name).name
@@ -139,6 +162,8 @@ class LlamaCppLauncher:
             str(self._binary),
             "-m",
             str(model_path),
+            "--alias",
+            model_path.name,
             "-ngl",
             "99",
             "-c",
@@ -345,9 +370,66 @@ def get_llamacpp_launcher() -> LlamaCppLauncher:
     return _LAUNCHER
 
 
+def _is_cloud_model_id(model: str) -> bool:
+    if not model:
+        return False
+    try:
+        from openjarvis.engine.nim import list_configured_nim_models
+
+        if model in list_configured_nim_models():
+            return True
+    except Exception:
+        pass
+    try:
+        from openjarvis.server.cloud_router import is_cloud_model
+
+        if is_cloud_model(model):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def bootstrap_default_llamacpp(
+    model: Optional[str] = None,
+    *,
+    engine_key: Optional[str] = None,
+    default_engine: str = "llamacpp",
+) -> Optional[str]:
+    """Lazily start root ``./llama.cpp`` if it is the preferred local engine.
+
+    Returns the ``llama-server`` URL when ready (or already reachable), or
+    ``None`` when another engine was explicitly requested, the target model is
+    a cloud model, or no binary/GGUF model exists in the repository root.
+    """
+    if engine_key not in (None, "llamacpp"):
+        return None
+    if engine_key is None and default_engine != "llamacpp":
+        return None
+    if engine_key is None and model and _is_cloud_model_id(model):
+        return None
+
+    launcher = get_llamacpp_launcher()
+    if launcher.is_reachable():
+        launcher.touch()
+        return launcher.host_url
+
+    local_ggufs = launcher.list_local_models()
+    if not local_ggufs or not launcher._binary.is_file():
+        return None
+
+    target_gguf = (
+        Path(model).name
+        if model and launcher.has_local_model(model)
+        else local_ggufs[0]
+    )
+    return launcher.ensure_running(target_gguf)
+
+
 __all__ = [
     "CONTEXT_PRESETS",
     "LlamaCppLauncher",
+    "bootstrap_default_llamacpp",
     "get_llamacpp_launcher",
     "resolve_context_tokens",
 ]

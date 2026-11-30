@@ -117,6 +117,12 @@ def _read_input(prompt: str = "You> ") -> Optional[str]:
     default=False,
     help="Enable voice I/O: mic input with silence detection + TTS response playback.",
 )
+@click.option(
+    "--no-stream",
+    is_flag=True,
+    default=False,
+    help="Disable live token streaming.",
+)
 @runtime_cli_options
 def chat(
     engine_key: str | None,
@@ -127,6 +133,7 @@ def chat(
     system_prompt: str | None,
     persona_name: str | None,
     voice_mode: bool,
+    no_stream: bool,
     num_ctx: int | None,
     num_gpu: int | None,
     skip_runtime_panel: bool,
@@ -139,17 +146,24 @@ def chat(
     ``JARVIS_SKIP_MODEL_PICK=1``).
 
     Commands during chat:
-      /quit, /exit  — end session
-      /clear        — clear conversation history
-      /model        — show current model
-      /runtime      — Ollama context + GPU offload for this session
-      /help         — show available commands
-      /history      — show conversation history
+      /quit, /exit     — end session
+      /clear           — clear conversation history
+      /model [id|num]  — list or switch local/cloud models mid-chat
+      /runtime         — Ollama context + GPU offload for this session
+      /help            — show available commands
+      /history         — show conversation history
 
     Pass --voice to use microphone input (silence-detection) and hear responses
     read back via text-to-speech (kokoro local or OpenAI TTS).
     """
     console = Console(stderr=True)
+
+    try:
+        from openjarvis.core.env_loader import load_repo_dotenv
+
+        load_repo_dotenv()
+    except Exception:
+        pass
 
     config = load_config()
     bus = EventBus(record_history=False)
@@ -164,9 +178,22 @@ def chat(
 
     # Resolve engine
     from openjarvis.engine import get_engine
+    from openjarvis.engine._discovery import get_engine as _real_get_engine
     from openjarvis.intelligence import register_builtin_models
 
     register_builtin_models()
+
+    if get_engine is _real_get_engine and engine_key in (None, "llamacpp"):
+        try:
+            from openjarvis.engine.llamacpp_launcher import bootstrap_default_llamacpp
+
+            bootstrap_default_llamacpp(
+                model_name,
+                engine_key=engine_key,
+                default_engine=config.engine.default,
+            )
+        except Exception as exc:
+            logger.debug("Default llama-server bootstrap skipped: %s", exc)
 
     resolved = get_engine(config, engine_key)
     if resolved is None:
@@ -468,11 +495,155 @@ def chat(
                 history.append(Message(role=Role.SYSTEM, content=system_prompt))
             console.print("[dim]History cleared.[/dim]")
             continue
-        elif cmd == "/model":
-            console.print(
-                f"Model: [cyan]{_safe_rich_label(model)}[/cyan]  "
-                f"Engine: [cyan]{_safe_rich_label(engine_name)}[/cyan]"
+        elif cmd == "/model" or cmd.startswith("/model "):
+            from openjarvis.cli._model_switch import sanitize_model_id
+            from openjarvis.engine.llamacpp_launcher import get_llamacpp_launcher
+            from openjarvis.engine.multi import MultiEngine
+            from openjarvis.server.assistant_routes import (
+                _build_provider_engine,
+                _collect_configured_cloud_providers,
+                _infer_provider,
+                _unwrap_engine,
             )
+
+            arg = user_input[len("/model") :].strip()
+
+            def _gather_switchable_models() -> list[tuple[str, str]]:
+                items: list[tuple[str, str]] = []
+                seen_ids: set[str] = set()
+                try:
+                    for mid in get_llamacpp_launcher().list_local_models():
+                        if mid not in seen_ids:
+                            seen_ids.add(mid)
+                            items.append(("llamacpp", mid))
+                except Exception:
+                    pass
+                try:
+                    for p_info in _collect_configured_cloud_providers().values():
+                        prov = p_info["provider"]
+                        for mid in p_info["models"]:
+                            if mid not in seen_ids:
+                                seen_ids.add(mid)
+                                items.append((prov, mid))
+                except Exception:
+                    pass
+                try:
+                    for mid in engine.list_models():
+                        mid_s = sanitize_model_id(str(mid))
+                        if mid_s and mid_s not in seen_ids:
+                            seen_ids.add(mid_s)
+                            items.append((engine_name, mid_s))
+                except Exception:
+                    pass
+                return items
+
+            switchable = _gather_switchable_models()
+            if not arg:
+                console.print(
+                    f"Model: [cyan]{_safe_rich_label(model)}[/cyan]  "
+                    f"Engine: [cyan]{_safe_rich_label(engine_name)}[/cyan]"
+                )
+                if switchable:
+                    console.print("[bold]Switchable models[/bold] (/model <num|id>):")
+                    for idx, (prov, mid) in enumerate(switchable, 1):
+                        tag = "local" if prov == "llamacpp" else prov
+                        marker = " [green]*[/green]" if mid == model else ""
+                        console.print(
+                            f"  {idx:2}) [cyan]{_safe_rich_label(mid)}[/cyan] "
+                            f"[dim]({tag})[/dim]{marker}"
+                        )
+                continue
+
+            target_model = sanitize_model_id(arg)
+            target_provider: Optional[str] = None
+            if target_model.isdigit():
+                idx = int(target_model)
+                if 1 <= idx <= len(switchable):
+                    target_provider, target_model = switchable[idx - 1]
+                else:
+                    console.print(
+                        f"[yellow]Invalid model number {idx} (1-{len(switchable)}).[/yellow]"
+                    )
+                    continue
+            else:
+                for prov, mid in switchable:
+                    if mid == target_model:
+                        target_provider = prov
+                        break
+                if target_provider is None:
+                    target_provider = _infer_provider(target_model)
+
+            try:
+                host_override: Optional[str] = None
+                if target_provider == "llamacpp":
+                    launcher = get_llamacpp_launcher()
+                    if launcher.has_local_model(target_model):
+                        console.print(
+                            f"[dim]Ensuring local llama.cpp is running for "
+                            f"{_safe_rich_label(target_model)}...[/dim]"
+                        )
+                        host_override = launcher.ensure_running(target_model)
+                        target_model = launcher.active_model or target_model
+
+                if target_provider in ("llamacpp", "nim", "cloud"):
+                    parent, attr, inner = _unwrap_engine(engine)
+                    if isinstance(inner, MultiEngine):
+                        existing = next(
+                            (e for k, e in inner._engines if k == target_provider),
+                            None,
+                        )
+                        if existing is None or (
+                            host_override is not None
+                            and getattr(existing, "_host", None)
+                            != host_override.rstrip("/")
+                        ):
+                            new_eng = _build_provider_engine(
+                                target_provider, host=host_override
+                            )
+                            inner._engines = [
+                                (k, e)
+                                for k, e in inner._engines
+                                if k != target_provider
+                            ] + [(target_provider, new_eng)]
+                        inner._refresh_map()
+                    else:
+                        inner_key = getattr(inner, "engine_id", None) or engine_name
+                        if inner_key != target_provider or (
+                            host_override is not None
+                            and getattr(inner, "_host", None)
+                            != host_override.rstrip("/")
+                        ):
+                            new_eng = _build_provider_engine(
+                                target_provider, host=host_override
+                            )
+                            replacement = (
+                                new_eng
+                                if inner_key == target_provider
+                                else MultiEngine(
+                                    [(inner_key, inner), (target_provider, new_eng)]
+                                )
+                            )
+                            if parent is not None and attr is not None:
+                                setattr(parent, attr, replacement)
+                            else:
+                                engine = replacement
+                                if agent is not None:
+                                    agent._engine = replacement
+                            engine_name = (
+                                target_provider
+                                if inner_key == target_provider
+                                else "multi"
+                            )
+
+                model = target_model
+                if agent is not None and hasattr(agent, "_model"):
+                    agent._model = model
+                console.print(
+                    f"[green]Switched to[/green] [cyan]{_safe_rich_label(model)}[/cyan] "
+                    f"[dim]({target_provider})[/dim] — conversation history preserved."
+                )
+            except Exception as exc:
+                console.print(f"[red]Failed to switch model:[/red] {escape(str(exc))}")
             continue
         elif cmd == "/runtime":
             console.print(
@@ -484,12 +655,13 @@ def chat(
         elif cmd == "/help":
             console.print(
                 "[bold]Commands:[/bold]\n"
-                "  /quit, /exit  — end session\n"
-                "  /clear        — clear conversation\n"
-                "  /model        — show model info\n"
-                "  /runtime      — Ollama context + GPU offload for this session\n"
-                "  /history      — show conversation\n"
-                "  /help         — this message"
+                "  /quit, /exit     — end session\n"
+                "  /clear           — clear conversation\n"
+                "  /model [id|num]  — list or switch local/cloud models mid-chat\n"
+                "  /compact         — compact conversation history\n"
+                "  /runtime         — Ollama context + GPU offload for this session\n"
+                "  /history         — show conversation\n"
+                "  /help            — this message"
             )
             continue
         elif cmd == "/history":
@@ -541,6 +713,12 @@ def chat(
 
         # Generate response even when optional memory context is unavailable.
         try:
+            from openjarvis.cli._stream_display import (
+                stream_agent_to_terminal,
+                stream_engine_to_terminal,
+            )
+
+            did_stream = False
             if agent is not None:
                 from openjarvis.agents._stubs import AgentContext
 
@@ -550,14 +728,22 @@ def chat(
                 for msg in history[:-1]:
                     if msg.role != Role.SYSTEM:
                         agent_context.conversation.add(msg)
-                response = agent.run(user_input, context=agent_context)
+                response, did_stream = stream_agent_to_terminal(
+                    lambda: agent.run(user_input, context=agent_context),
+                    console=console,
+                    bus=bus,
+                    stream=(not no_stream),
+                )
                 content = (
                     response.content if hasattr(response, "content") else str(response)
                 )
             else:
-                result = engine.generate(
+                result, did_stream = stream_engine_to_terminal(
+                    engine,
                     generation_history,
                     model=model,
+                    console=console,
+                    stream=(not no_stream),
                     **engine_kwargs,
                 )
                 content = (
@@ -567,9 +753,12 @@ def chat(
                 )
 
             history.append(Message(role=Role.ASSISTANT, content=content))
-            console.print()
-            console.print(Markdown(content))
-            console.print()
+            if not did_stream:
+                console.print()
+                console.print(Markdown(content))
+                console.print()
+            else:
+                console.print()
             if voice_mode:
                 assert voice_session is not None
                 speak(content, console, voice_session)

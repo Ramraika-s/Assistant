@@ -297,12 +297,14 @@ class NIMEngine(InferenceEngine):
                         delta = choice.get("delta", {})
                         finish = choice.get("finish_reason")
                         content = delta.get("content")
+                        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                         tool_calls = delta.get("tool_calls")
                         usage = chunk.get("usage")
 
-                        if content or tool_calls or finish or usage:
+                        if content or reasoning or tool_calls or finish or usage:
                             yield StreamChunk(
                                 content=content,
+                                reasoning=reasoning,
                                 tool_calls=tool_calls,
                                 finish_reason=finish,
                                 usage=usage,

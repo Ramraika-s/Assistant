@@ -6,10 +6,10 @@ import { StreamingDots } from './StreamingDots';
 import { useAppStore } from '../../lib/store';
 import { shouldAutoplayFinishedReply, useTtsStore } from '../../lib/tts';
 import { stripThinkTags } from '../../lib/message-text';
-import { Sparkles, PanelRightOpen, PanelRightClose, Database, MessageSquare, X } from 'lucide-react';
+import { Sparkles, PanelRightOpen, PanelRightClose, Database, MessageSquare, X, Cpu, Cloud, Loader2 } from 'lucide-react';
 import { listConnectors } from '../../lib/connectors-api';
 import { ContextWindowSelector, type LocalContextPreset } from '../ContextWindowSelector';
-import { compactConversation, fetchAssistantModels, setLocalContextPreset } from '../../lib/api';
+import { compactConversation, fetchAssistantModels, selectAssistantModel, setLocalContextPreset } from '../../lib/api';
 
 function getGreeting(): string {
   const hour = new Date().getHours();
@@ -25,7 +25,10 @@ export function ChatArea() {
   const systemPanelOpen = useAppStore((s) => s.systemPanelOpen);
   const toggleSystemPanel = useAppStore((s) => s.toggleSystemPanel);
   const selectedModel = useAppStore((s) => s.selectedModel);
+  const setSelectedModel = useAppStore((s) => s.setSelectedModel);
   const models = useAppStore((s) => s.models);
+  const modelLoading = useAppStore((s) => s.modelLoading);
+  const setModelLoading = useAppStore((s) => s.setModelLoading);
   const [contextPreset, setContextPreset] = useState<LocalContextPreset>('medium');
   const navigate = useNavigate();
   const listRef = useRef<HTMLDivElement>(null);
@@ -135,8 +138,69 @@ export function ChatArea() {
 
   const isEmpty = messages.length === 0 && !isCurrentChatStreaming;
 
+  const isCloudId = (id: string, owner?: string) =>
+    owner === 'nim' ||
+    owner === 'cloud' ||
+    owner === 'litellm' ||
+    id.startsWith('gpt-') ||
+    id.startsWith('chatgpt-') ||
+    id.startsWith('o1-') ||
+    id.startsWith('o3-') ||
+    id.startsWith('o4-') ||
+    id.startsWith('claude-') ||
+    id.startsWith('gemini-') ||
+    id.startsWith('openrouter/') ||
+    id.startsWith('atlascloud/') ||
+    id.startsWith('MiniMax-') ||
+    id.startsWith('deepseek-') ||
+    id.includes('/');
+
   const selectedOwner = models.find((m) => m.id === selectedModel)?.owned_by;
-  const isCloudModel = selectedOwner === 'nim' || selectedOwner === 'cloud' || (selectedModel?.includes('/') ?? false);
+  const isCloudModel = selectedModel ? isCloudId(selectedModel, selectedOwner) : false;
+
+  const localModels = models.filter((m) => !isCloudId(m.id, m.owned_by));
+  const cloudModels = models.filter((m) => isCloudId(m.id, m.owned_by));
+
+  const handleQuickModelSwitch = async (nextModelId: string) => {
+    if (!nextModelId || nextModelId === selectedModel) return;
+    const match = models.find((m) => m.id === nextModelId);
+    const owner = match?.owned_by;
+    const provider: 'llamacpp' | 'nim' | 'cloud' | 'auto' =
+      owner === 'llamacpp' || nextModelId.endsWith('.gguf')
+        ? 'llamacpp'
+        : owner === 'nim'
+        ? 'nim'
+        : owner === 'cloud'
+        ? 'cloud'
+        : 'auto';
+
+    setSelectedModel(nextModelId);
+    setModelLoading(true);
+    useAppStore.getState().addLogEntry({
+      timestamp: Date.now(),
+      level: 'info',
+      category: 'model',
+      message: `Switching mid-chat to ${nextModelId} (${provider})...`,
+    });
+    try {
+      await selectAssistantModel(provider, nextModelId);
+      useAppStore.getState().addLogEntry({
+        timestamp: Date.now(),
+        level: 'info',
+        category: 'model',
+        message: `${nextModelId} ready`,
+      });
+    } catch (e: any) {
+      useAppStore.getState().addLogEntry({
+        timestamp: Date.now(),
+        level: 'error',
+        category: 'model',
+        message: `Failed to switch to ${nextModelId}: ${e?.message || e}`,
+      });
+    } finally {
+      setModelLoading(false);
+    }
+  };
 
   useEffect(() => {
     fetchAssistantModels()
@@ -177,8 +241,54 @@ export function ChatArea() {
   return (
     <div className="flex flex-col h-full">
       {/* Toggle bar */}
-      <div className="flex items-center justify-between px-3 py-1.5 shrink-0">
-        <div>
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5 shrink-0 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap">
+          {models.length > 0 && (
+            <div
+              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs"
+              style={{
+                background: 'var(--color-bg-secondary)',
+                border: '1px solid var(--color-border)',
+                color: 'var(--color-text)',
+              }}
+              title="Switch between local llama.cpp and cloud API models mid-chat"
+            >
+              {modelLoading ? (
+                <Loader2 size={12} className="animate-spin shrink-0" style={{ color: 'var(--color-accent)' }} />
+              ) : isCloudModel ? (
+                <Cloud size={12} className="shrink-0" style={{ color: 'var(--color-accent)' }} />
+              ) : (
+                <Cpu size={12} className="shrink-0" style={{ color: 'var(--color-accent)' }} />
+              )}
+              <select
+                aria-label="Active model"
+                value={selectedModel}
+                disabled={isCurrentChatStreaming || modelLoading}
+                onChange={(e) => void handleQuickModelSwitch(e.target.value)}
+                className="bg-transparent outline-none text-xs max-w-[230px] truncate cursor-pointer disabled:opacity-50"
+                style={{ color: 'var(--color-text)' }}
+              >
+                {localModels.length > 0 && (
+                  <optgroup label="Local (llama.cpp)">
+                    {localModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.id}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {cloudModels.length > 0 && (
+                  <optgroup label="Cloud API">
+                    {cloudModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.id}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+            </div>
+          )}
           {selectedModel && (
             <ContextWindowSelector
               isCloudModel={isCloudModel}
@@ -294,7 +404,7 @@ export function ChatArea() {
               );
             })}
             {(() => {
-              if (!isCurrentChatStreaming || streamState.content !== '') return null;
+              if (!isCurrentChatStreaming || streamState.content !== '' || (streamState.reasoning ?? '') !== '') return null;
               // For research messages the ResearchTimeline handles its own
               // pre-content loading state — suppress the generic dots.
               const last = messages[messages.length - 1];

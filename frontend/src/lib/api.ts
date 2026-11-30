@@ -18,13 +18,22 @@ export const isTauri = () => typeof window !== 'undefined' && !!window.__TAURI_I
 export type CloudKeyStatus = Record<string, boolean>;
 
 export async function getCloudKeyStatus(): Promise<CloudKeyStatus> {
-  if (!isTauri()) return {};
+  if (isTauri()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const rows = await invoke<Array<{ key: string; set: boolean }>>('get_cloud_key_status');
+      return Object.fromEntries(rows.map((row) => [row.key, row.set]));
+    } catch (e: any) {
+      throw new Error(e?.message ?? e ?? 'Failed to read cloud key status');
+    }
+  }
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    const rows = await invoke<Array<{ key: string; set: boolean }>>('get_cloud_key_status');
-    return Object.fromEntries(rows.map((row) => [row.key, row.set]));
-  } catch (e: any) {
-    throw new Error(e?.message ?? e ?? 'Failed to read cloud key status');
+    const res = await fetch(`${getBase()}/v1/assistant/cloud/status`, { headers: authHeaders() });
+    if (!res.ok) return {};
+    const data = await res.json();
+    return (data?.keys && typeof data.keys === 'object') ? data.keys : {};
+  } catch {
+    return {};
   }
 }
 
@@ -1288,7 +1297,11 @@ export async function fetchAssistantModels() {
   return res.json();
 }
 
-export async function selectAssistantModel(provider: 'llamacpp' | 'nim', model: string, contextPreset?: string) {
+export async function selectAssistantModel(
+  provider: 'llamacpp' | 'nim' | 'cloud' | 'auto',
+  model: string,
+  contextPreset?: string,
+) {
   const res = await fetch(`${getBase()}/v1/assistant/model/select`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -1324,19 +1337,27 @@ export async function fetchAllAvailableModels(): Promise<ModelInfo[]> {
     fetchAssistantModels().catch(() => null),
   ]);
   const byId = new Map<string, ModelInfo>();
-  for (const m of baseModels) {
-    byId.set(m.id, m);
-  }
   const localModels: string[] = assistant?.local?.models ?? [];
+  const localSet = new Set(localModels);
+  for (const m of baseModels) {
+    const owner = localSet.has(m.id) ? 'llamacpp' : m.owned_by;
+    byId.set(m.id, { ...m, owned_by: owner });
+  }
   for (const id of localModels) {
     if (!byId.has(id)) {
       byId.set(id, { id, object: 'model', created: 0, owned_by: 'llamacpp' });
     }
   }
   const cloudModels: string[] = assistant?.cloud?.models ?? [];
+  const cloudOwners: Record<string, string> = assistant?.cloud?.model_owners ?? {};
   for (const id of cloudModels) {
     if (!byId.has(id)) {
-      byId.set(id, { id, object: 'model', created: 0, owned_by: 'nim' });
+      byId.set(id, {
+        id,
+        object: 'model',
+        created: 0,
+        owned_by: cloudOwners[id] || 'cloud',
+      });
     }
   }
   return Array.from(byId.values());

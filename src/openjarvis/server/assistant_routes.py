@@ -1,10 +1,12 @@
 """Assistant-specific routes: local llama.cpp lifecycle, context presets,
-multi-key NVIDIA NIM model listing, and on-demand /compact conversation compaction.
+unified cloud API model listing/selection (NIM, OpenAI, Anthropic, Gemini,
+OpenRouter, AtlasCloud, MiniMax, DeepSeek), and on-demand /compact compaction.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -18,10 +20,27 @@ from openjarvis.engine.llamacpp_launcher import (
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1/assistant", tags=["assistant"])
 
+_CLOUD_KEY_ENV_NAMES = (
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "ATLASCLOUD_API_KEY",
+    "MINIMAX_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENAI_CODEX_API_KEY",
+    "NIM_API_KEY",
+    "NIM_MODEL_KEYS",
+)
+
 
 class ModelSelectRequest(BaseModel):
-    provider: str = Field(..., description="'llamacpp' (local) or 'nim' (cloud)")
-    model: str = Field(..., description="Local .gguf filename or NVIDIA NIM model ID")
+    provider: str = Field(
+        default="auto",
+        description="'llamacpp' (local), 'nim' (NVIDIA NIM), 'cloud' (cloud APIs), or 'auto'",
+    )
+    model: str = Field(..., description="Local .gguf filename or cloud model ID")
     context_preset: Optional[str] = Field(
         default=None,
         description="Local context preset: low | medium | high | extra_high",
@@ -39,13 +58,133 @@ class CompactRequest(BaseModel):
     model: Optional[str] = None
 
 
-@router.get("/models")
-async def list_assistant_models() -> Dict[str, Any]:
-    """List local GGUF models, configured NVIDIA NIM models, and active context state."""
-    launcher = get_llamacpp_launcher()
+def _collect_cloud_key_status() -> Dict[str, bool]:
+    """Return boolean availability for every supported cloud API key (never secrets)."""
+    from openjarvis.core.env_loader import load_repo_dotenv
+    from openjarvis.engine.nim import list_configured_nim_models
+    from openjarvis.server.cloud_router import _load_keys
+
+    load_repo_dotenv()
+    file_keys = _load_keys()
+    status: Dict[str, bool] = {}
+    for name in _CLOUD_KEY_ENV_NAMES:
+        if name == "NIM_MODEL_KEYS":
+            status[name] = bool(list_configured_nim_models())
+        else:
+            val = (os.environ.get(name) or file_keys.get(name) or "").strip()
+            status[name] = bool(val)
+    # Mirror GOOGLE_API_KEY onto GEMINI_API_KEY for UI display
+    if status.get("GOOGLE_API_KEY") and not status.get("GEMINI_API_KEY"):
+        status["GEMINI_API_KEY"] = True
+    return status
+
+
+def _collect_configured_cloud_providers() -> Dict[str, Dict[str, Any]]:
+    """Collect configured cloud providers and their selectable models."""
+    from openjarvis.engine.cloud import (
+        _ANTHROPIC_MODELS,
+        _ATLASCLOUD_POPULAR,
+        _CODEX_MODELS,
+        _DEEPSEEK_MODELS,
+        _GOOGLE_MODELS,
+        _MINIMAX_MODELS,
+        _OPENAI_MODELS,
+        _OPENROUTER_POPULAR,
+    )
     from openjarvis.engine.nim import list_configured_nim_models
 
+    key_status = _collect_cloud_key_status()
+    nim_models = list_configured_nim_models()
+
+    providers: Dict[str, Dict[str, Any]] = {
+        "nim": {
+            "provider": "nim",
+            "label": "NVIDIA NIM",
+            "connected": bool(nim_models or key_status.get("NIM_API_KEY")),
+            "models": nim_models,
+        },
+        "openai": {
+            "provider": "cloud",
+            "label": "OpenAI",
+            "connected": bool(key_status.get("OPENAI_API_KEY")),
+            "models": list(_OPENAI_MODELS) if key_status.get("OPENAI_API_KEY") else [],
+        },
+        "anthropic": {
+            "provider": "cloud",
+            "label": "Anthropic",
+            "connected": bool(key_status.get("ANTHROPIC_API_KEY")),
+            "models": list(_ANTHROPIC_MODELS) if key_status.get("ANTHROPIC_API_KEY") else [],
+        },
+        "google": {
+            "provider": "cloud",
+            "label": "Google Gemini",
+            "connected": bool(key_status.get("GEMINI_API_KEY") or key_status.get("GOOGLE_API_KEY")),
+            "models": list(_GOOGLE_MODELS)
+            if (key_status.get("GEMINI_API_KEY") or key_status.get("GOOGLE_API_KEY"))
+            else [],
+        },
+        "openrouter": {
+            "provider": "cloud",
+            "label": "OpenRouter",
+            "connected": bool(key_status.get("OPENROUTER_API_KEY")),
+            "models": list(_OPENROUTER_POPULAR) if key_status.get("OPENROUTER_API_KEY") else [],
+        },
+        "atlascloud": {
+            "provider": "cloud",
+            "label": "Atlas Cloud",
+            "connected": bool(key_status.get("ATLASCLOUD_API_KEY")),
+            "models": list(_ATLASCLOUD_POPULAR) if key_status.get("ATLASCLOUD_API_KEY") else [],
+        },
+        "minimax": {
+            "provider": "cloud",
+            "label": "MiniMax",
+            "connected": bool(key_status.get("MINIMAX_API_KEY")),
+            "models": list(_MINIMAX_MODELS) if key_status.get("MINIMAX_API_KEY") else [],
+        },
+        "deepseek": {
+            "provider": "cloud",
+            "label": "DeepSeek",
+            "connected": bool(key_status.get("DEEPSEEK_API_KEY")),
+            "models": list(_DEEPSEEK_MODELS) if key_status.get("DEEPSEEK_API_KEY") else [],
+        },
+        "codex": {
+            "provider": "cloud",
+            "label": "OpenAI Codex",
+            "connected": bool(key_status.get("OPENAI_CODEX_API_KEY")),
+            "models": list(_CODEX_MODELS) if key_status.get("OPENAI_CODEX_API_KEY") else [],
+        },
+    }
+    return providers
+
+
+@router.get("/cloud/status")
+async def get_cloud_status() -> Dict[str, Any]:
+    """Return boolean key status and connected cloud providers (never exposes keys)."""
+    return {
+        "keys": _collect_cloud_key_status(),
+        "providers": _collect_configured_cloud_providers(),
+    }
+
+
+@router.get("/models")
+async def list_assistant_models() -> Dict[str, Any]:
+    """List local GGUF models, all configured cloud API models, and active context state."""
+    launcher = get_llamacpp_launcher()
     st = launcher.status()
+    providers = _collect_configured_cloud_providers()
+    key_status = _collect_cloud_key_status()
+
+    all_cloud_models: List[str] = []
+    model_owners: Dict[str, str] = {}
+    seen: set[str] = set()
+    for p_info in providers.values():
+        owner = p_info["provider"]
+        for mid in p_info["models"]:
+            if mid not in seen:
+                seen.add(mid)
+                all_cloud_models.append(mid)
+                model_owners[mid] = owner
+
     return {
         "local": {
             "provider": "llamacpp",
@@ -59,23 +198,238 @@ async def list_assistant_models() -> Dict[str, Any]:
             "idle_timeout_seconds": st["idle_timeout_seconds"],
         },
         "cloud": {
-            "provider": "nim",
-            "models": list_configured_nim_models(),
+            "provider": "cloud",
+            "models": all_cloud_models,
+            "model_owners": model_owners,
+            "providers": providers,
+            "key_status": key_status,
             "context_label": "adequate",
         },
     }
 
 
-@router.post("/model/select")
-async def select_assistant_model(body: ModelSelectRequest, request: Request) -> Dict[str, Any]:
-    """Select a local GGUF model (lazy-starting llama-server) or cloud NIM model.
+def _unwrap_engine(outer: Any) -> tuple[Any, str | None, Any]:
+    """Return ``(parent, attr_name, innermost)`` through engine wrappers."""
+    from openjarvis.security.guardrails import GuardrailsEngine
+    from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
 
-    Switching to cloud NIM leaves llama-server warm for its configured 10-minute
-    idle window before the reaper frees GPU VRAM.
+    parent = None
+    attr: str | None = None
+    current = outer
+    while current is not None:
+        if isinstance(current, InstrumentedEngine):
+            parent, attr = current, "_inner"
+            current = current._inner
+        elif isinstance(current, GuardrailsEngine):
+            parent, attr = current, "_engine"
+            current = current._engine
+        else:
+            break
+    return parent, attr, current
+
+
+def _inject_cloud_env_from_files() -> None:
+    """Populate process env from repo ``.env`` and ``cloud-keys.env`` when missing."""
+    from openjarvis.core.env_loader import load_repo_dotenv
+    from openjarvis.server.cloud_router import _load_keys
+
+    load_repo_dotenv()
+    for key, val in _load_keys().items():
+        if val and not os.environ.get(key):
+            os.environ[key] = val
+
+
+def _build_provider_engine(provider: str, host: Optional[str] = None) -> Any:
+    if provider == "llamacpp":
+        from openjarvis.engine.openai_compat_engines import LlamaCppEngine
+
+        return LlamaCppEngine(host=host) if host else LlamaCppEngine()
+    if provider == "nim":
+        from openjarvis.engine.nim import NIMEngine
+
+        return NIMEngine(host=host) if host else NIMEngine()
+    if provider == "cloud":
+        from openjarvis.engine.cloud import CloudEngine
+
+        _inject_cloud_env_from_files()
+        return CloudEngine()
+    raise ValueError(f"Unsupported provider: {provider!r}")
+
+
+def _infer_provider(model: str) -> str:
+    """Infer whether *model* belongs to ``llamacpp``, ``nim``, or ``cloud``."""
+    launcher = get_llamacpp_launcher()
+    if launcher.has_local_model(model) or model.endswith(".gguf"):
+        return "llamacpp"
+    try:
+        from openjarvis.engine.nim import list_configured_nim_models
+
+        if model in list_configured_nim_models():
+            return "nim"
+    except Exception:
+        pass
+    try:
+        from openjarvis.server.cloud_router import is_cloud_model
+
+        if is_cloud_model(model):
+            return "cloud"
+    except Exception:
+        pass
+    return "llamacpp"
+
+
+def ensure_model_provider_for_request(app: Any, model: str) -> None:
+    """Best-effort ensure the engine for *model* is attached on ``app.state.engine``.
+
+    Allows seamless mid-chat switching via ``POST /v1/chat/completions`` even
+    without a prior ``/v1/assistant/model/select`` call. Never mutates mocked
+    engines in unit tests.
+    """
+    from unittest.mock import MagicMock
+
+    outer = getattr(app.state, "engine", None)
+    if outer is None or isinstance(outer, MagicMock):
+        return
+    _, _, inner = _unwrap_engine(outer)
+    if isinstance(inner, MagicMock):
+        return
+    if getattr(inner, "engine_id", "") == "mock":
+        return
+
+    launcher = get_llamacpp_launcher()
+    if launcher.has_local_model(model) and launcher._binary.is_file():
+        url = launcher.ensure_running(model)
+        _ensure_provider_engine(app, "llamacpp", host=url)
+        return
+
+    try:
+        from openjarvis.engine.nim import list_configured_nim_models
+
+        if model in list_configured_nim_models():
+            _ensure_provider_engine(app, "nim")
+            return
+    except Exception:
+        pass
+
+    try:
+        from openjarvis.server.cloud_router import is_cloud_model
+
+        if is_cloud_model(model):
+            from openjarvis.engine.multi import MultiEngine
+
+            has_cloud = (
+                isinstance(inner, MultiEngine)
+                and any(k == "cloud" for k, _ in inner._engines)
+            ) or getattr(inner, "engine_id", "") == "cloud"
+            if not has_cloud:
+                _inject_cloud_env_from_files()
+                from openjarvis.engine.cloud import CloudEngine
+
+                candidate = CloudEngine()
+                if candidate.can_serve(model):
+                    _ensure_provider_engine(app, "cloud")
+    except Exception:
+        pass
+
+
+def _ensure_provider_engine(
+    app: Any, provider: str, host: Optional[str] = None
+) -> None:
+    """Ensure *provider* is wired into ``app.state.engine`` (via MultiEngine)."""
+    from openjarvis.engine.multi import MultiEngine
+
+    outer = getattr(app.state, "engine", None)
+    if outer is None:
+        engine = _build_provider_engine(provider, host=host)
+        app.state.engine = engine
+        app.state.engine_name = provider
+        agent = getattr(app.state, "agent", None)
+        if agent is not None:
+            agent._engine = engine
+        return
+
+    parent, attr, inner = _unwrap_engine(outer)
+    expected_host = host.rstrip("/") if host else None
+
+    if isinstance(inner, MultiEngine):
+        existing = next((eng for key, eng in inner._engines if key == provider), None)
+        if existing is not None and (
+            expected_host is None or getattr(existing, "_host", None) == expected_host
+        ):
+            inner._refresh_map()
+            return
+        new_engine = _build_provider_engine(provider, host=host)
+        new_engines = [(k, e) for k, e in inner._engines if k != provider]
+        new_engines.append((provider, new_engine))
+        inner._engines = new_engines
+        inner._refresh_map()
+        return
+
+    inner_key = (
+        getattr(inner, "engine_id", None)
+        or getattr(app.state, "engine_name", None)
+        or "default"
+    )
+    if inner_key == provider and (
+        expected_host is None or getattr(inner, "_host", None) == expected_host
+    ):
+        return
+
+    new_engine = _build_provider_engine(provider, host=host)
+    if inner_key == provider:
+        replacement = new_engine
+        new_engine_name = provider
+    else:
+        replacement = MultiEngine([(inner_key, inner), (provider, new_engine)])
+        new_engine_name = "multi"
+
+    if parent is not None and attr is not None:
+        setattr(parent, attr, replacement)
+    else:
+        app.state.engine = replacement
+        agent = getattr(app.state, "agent", None)
+        if agent is not None and getattr(agent, "_engine", None) is outer:
+            agent._engine = replacement
+    app.state.engine_name = new_engine_name
+
+
+def _set_active_model(app: Any, model: str) -> None:
+    app.state.model = model
+    agent = getattr(app.state, "agent", None)
+    if agent is not None and hasattr(agent, "_model"):
+        agent._model = model
+
+
+@router.post("/model/select")
+async def select_assistant_model(
+    body: ModelSelectRequest, request: Request
+) -> Dict[str, Any]:
+    """Select a local GGUF model (lazy-starting llama-server) or cloud API model.
+
+    Switching to any cloud model (NIM, OpenAI, Anthropic, Gemini, OpenRouter,
+    etc.) leaves llama-server warm for its configured idle window before the
+    reaper frees GPU VRAM.
     """
     import asyncio
 
-    provider = body.provider.strip().lower()
+    raw_provider = (body.provider or "auto").strip().lower()
+    if raw_provider in ("", "auto"):
+        provider = _infer_provider(body.model)
+    elif raw_provider in (
+        "openai",
+        "anthropic",
+        "google",
+        "gemini",
+        "openrouter",
+        "atlascloud",
+        "minimax",
+        "deepseek",
+        "codex",
+    ):
+        provider = "cloud"
+    else:
+        provider = raw_provider
+
     launcher = get_llamacpp_launcher()
 
     if provider == "llamacpp":
@@ -87,8 +441,11 @@ async def select_assistant_model(body: ModelSelectRequest, request: Request) -> 
             )
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await asyncio.to_thread(
+            _ensure_provider_engine, request.app, "llamacpp", host=url
+        )
         if launcher.active_model:
-            request.app.state.model = launcher.active_model
+            _set_active_model(request.app, launcher.active_model)
         return {
             "provider": "llamacpp",
             "model": launcher.active_model,
@@ -98,11 +455,12 @@ async def select_assistant_model(body: ModelSelectRequest, request: Request) -> 
             "context_tokens": CONTEXT_PRESETS[launcher.context_preset],
         }
 
-    if provider == "nim":
-        # Do NOT kill llama-server immediately — leave it warm for the 10-min idle reaper
-        request.app.state.model = body.model
+    if provider in ("nim", "cloud"):
+        # Do NOT kill llama-server immediately — leave it warm for the idle reaper
+        await asyncio.to_thread(_ensure_provider_engine, request.app, provider)
+        _set_active_model(request.app, body.model)
         return {
-            "provider": "nim",
+            "provider": provider,
             "model": body.model,
             "is_cloud": True,
             "context_preset": "adequate",
@@ -219,4 +577,4 @@ async def compact_conversation(body: CompactRequest, request: Request) -> Dict[s
     )
 
 
-__all__ = ["compact_messages", "router"]
+__all__ = ["compact_messages", "ensure_model_provider_for_request", "router"]

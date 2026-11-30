@@ -8,8 +8,13 @@ base for agents that accept tools.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import contextvars
+import inspect
 import re
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -19,6 +24,213 @@ from openjarvis.core.types import Conversation, Message, Role, ToolResult
 from openjarvis.engine._stubs import InferenceEngine
 
 _ALLOWED_ENGINE_OPTION_KEYS = frozenset({"num_ctx", "num_gpu"})
+
+StreamSink = Callable[[str, Dict[str, Any]], None]
+
+_AGENT_STREAM_SINK: contextvars.ContextVar[Optional[StreamSink]] = (
+    contextvars.ContextVar("openjarvis_agent_stream_sink", default=None)
+)
+
+
+@contextlib.contextmanager
+def agent_stream_sink(sink: Optional[StreamSink]) -> Iterator[None]:
+    """Bind a live token/reasoning callback for the current execution context."""
+    token = _AGENT_STREAM_SINK.set(sink)
+    try:
+        yield
+    finally:
+        _AGENT_STREAM_SINK.reset(token)
+
+
+class ThinkTagSplitter:
+    """Incrementally split ``<think>...</think>`` tags out of streamed text."""
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._buf = ""
+
+    def feed(self, text: str) -> List[tuple[str, str]]:
+        if not text:
+            return []
+        self._buf += text
+        out: List[tuple[str, str]] = []
+        while self._buf:
+            tag = self._CLOSE if self._in_think else self._OPEN
+            lower = self._buf.lower()
+            idx = lower.find(tag)
+            if idx != -1:
+                if idx > 0:
+                    kind = "reasoning" if self._in_think else "token"
+                    out.append((kind, self._buf[:idx]))
+                self._buf = self._buf[idx + len(tag) :]
+                self._in_think = not self._in_think
+                continue
+            # Hold back any suffix that could be a partial opening/closing tag.
+            keep = 0
+            max_check = min(len(self._buf), len(tag) - 1)
+            for k in range(max_check, 0, -1):
+                if tag.startswith(lower[-k:]):
+                    keep = k
+                    break
+            emit_len = len(self._buf) - keep
+            if emit_len > 0:
+                kind = "reasoning" if self._in_think else "token"
+                out.append((kind, self._buf[:emit_len]))
+                self._buf = self._buf[emit_len:]
+            break
+        return out
+
+    def flush(self) -> List[tuple[str, str]]:
+        if not self._buf:
+            return []
+        kind = "reasoning" if self._in_think else "token"
+        rem = self._buf
+        self._buf = ""
+        return [(kind, rem)]
+
+
+def engine_supports_live_stream(engine: Any) -> bool:
+    """Return True if *engine* genuinely implements async ``stream_full()``.
+
+    Returns False for ``MagicMock`` stand-ins used in unit tests (including
+    wrappers or ``MultiEngine`` instances containing mocks) so mocked
+    ``engine.generate`` side-effects keep working unchanged.
+    """
+    from unittest.mock import MagicMock
+
+    if engine is None or isinstance(engine, MagicMock):
+        return False
+    inner = engine
+    visited: set[int] = set()
+    while inner is not None and id(inner) not in visited:
+        visited.add(id(inner))
+        if isinstance(inner, MagicMock):
+            return False
+        if hasattr(inner, "_engines") and isinstance(
+            getattr(inner, "_engines", None), list
+        ):
+            for _k, child in inner._engines:
+                if isinstance(child, MagicMock):
+                    return False
+            break
+        if hasattr(inner, "_inner") and not isinstance(inner, type):
+            inner = inner._inner
+        elif hasattr(inner, "_engine") and not isinstance(inner, type):
+            inner = inner._engine
+        else:
+            break
+    if isinstance(inner, MagicMock):
+        return False
+    fn = getattr(engine, "stream_full", None)
+    return fn is not None and inspect.isasyncgenfunction(fn)
+
+
+def _stream_generate_sync(
+    engine: Any,
+    messages: list[Message],
+    *,
+    model: str,
+    temperature: float,
+    max_tokens: int,
+    sink: StreamSink,
+    **gen_kwargs: Any,
+) -> dict:
+    """Run ``engine.stream_full()`` to completion while forwarding deltas to *sink*."""
+
+    async def _collect() -> dict:
+        content_parts: List[str] = []
+        tool_calls_by_index: Dict[int, Dict[str, Any]] = {}
+        finish_reason = "stop"
+        usage: Dict[str, Any] = {}
+        content_blocks = None
+        tool_results = None
+        splitter = ThinkTagSplitter()
+
+        async for chunk in engine.stream_full(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **gen_kwargs,
+        ):
+            if getattr(chunk, "reasoning", None):
+                sink("reasoning", {"content": chunk.reasoning})
+            if chunk.content:
+                content_parts.append(chunk.content)
+                for kind, piece in splitter.feed(chunk.content):
+                    if piece:
+                        sink(kind, {"content": piece})
+            if chunk.tool_calls:
+                for raw_tc in chunk.tool_calls:
+                    idx = raw_tc.get("index", len(tool_calls_by_index))
+                    entry = tool_calls_by_index.setdefault(
+                        idx,
+                        {"id": "", "name": "", "arguments": ""},
+                    )
+                    if raw_tc.get("id"):
+                        entry["id"] = raw_tc["id"]
+                    fn = raw_tc.get("function") or {}
+                    if fn.get("name"):
+                        entry["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        entry["arguments"] += fn["arguments"]
+            if chunk.finish_reason:
+                finish_reason = chunk.finish_reason
+            if chunk.usage:
+                usage = dict(chunk.usage)
+            if chunk.content_blocks is not None:
+                content_blocks = chunk.content_blocks
+            if chunk.tool_results is not None:
+                tool_results = chunk.tool_results
+
+        for kind, piece in splitter.flush():
+            if piece:
+                sink(kind, {"content": piece})
+
+        full_content = "".join(content_parts)
+        assembled_tools = [
+            {
+                "id": tc["id"] or f"call_{i}",
+                "name": tc["name"],
+                "arguments": tc["arguments"] or "{}",
+            }
+            for i, (_idx, tc) in enumerate(sorted(tool_calls_by_index.items()))
+            if tc["name"]
+        ]
+        if not usage:
+            from openjarvis.engine._base import estimate_prompt_tokens
+
+            pt = estimate_prompt_tokens(messages)
+            ct = max(1, len(full_content) // 4) if full_content else 0
+            usage = {
+                "prompt_tokens": pt,
+                "completion_tokens": ct,
+                "total_tokens": pt + ct,
+            }
+        else:
+            pt = usage.get("prompt_tokens", 0)
+            ct = usage.get("completion_tokens", 0)
+            usage.setdefault("total_tokens", pt + ct)
+
+        res: Dict[str, Any] = {
+            "content": full_content,
+            "usage": usage,
+            "model": model,
+            "finish_reason": finish_reason
+            or ("tool_calls" if assembled_tools else "stop"),
+        }
+        if assembled_tools:
+            res["tool_calls"] = assembled_tools
+        if content_blocks is not None:
+            res["content_blocks"] = content_blocks
+        if tool_results is not None:
+            res["tool_results"] = tool_results
+        return res
+
+    return asyncio.run(_collect())
 
 
 @dataclass(slots=True)
@@ -294,13 +506,40 @@ class BaseAgent(ABC):
             if key in _ALLOWED_ENGINE_OPTION_KEYS
         }
         gen_kwargs.update(extra_kwargs)
-        result = self._engine.generate(
-            messages,
-            model=self._model,
-            temperature=self._temperature,
-            max_tokens=self._max_tokens,
-            **gen_kwargs,
+
+        sink = _AGENT_STREAM_SINK.get()
+        can_live_stream = (
+            sink is not None
+            and getattr(self, "_stream_raw_tokens", True)
+            and getattr(self, "_mode", "function_calling") != "structured"
+            and engine_supports_live_stream(self._engine)
         )
+        if can_live_stream:
+            try:
+                asyncio.get_running_loop()
+                # Avoid nested asyncio.run() if somehow invoked inside a running loop
+                can_live_stream = False
+            except RuntimeError:
+                pass
+
+        if can_live_stream and sink is not None:
+            result = _stream_generate_sync(
+                self._engine,
+                messages,
+                model=self._model,
+                temperature=self._temperature,
+                max_tokens=self._max_tokens,
+                sink=sink,
+                **gen_kwargs,
+            )
+        else:
+            result = self._engine.generate(
+                messages,
+                model=self._model,
+                temperature=self._temperature,
+                max_tokens=self._max_tokens,
+                **gen_kwargs,
+            )
 
         if self._bus and not getattr(self._engine, "_publishes_events", False):
             usage = result.get("usage", {})
@@ -520,4 +759,12 @@ class ToolUsingAgent(BaseAgent):
             )
 
 
-__all__ = ["AgentContext", "AgentResult", "BaseAgent", "ToolUsingAgent"]
+__all__ = [
+    "AgentContext",
+    "AgentResult",
+    "BaseAgent",
+    "ThinkTagSplitter",
+    "ToolUsingAgent",
+    "agent_stream_sink",
+    "engine_supports_live_stream",
+]

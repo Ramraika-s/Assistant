@@ -149,6 +149,7 @@ const INITIAL_STREAM: StreamState = {
   elapsedMs: 0,
   activeToolCalls: [],
   content: '',
+  reasoning: '',
 };
 
 interface AppState {
@@ -202,6 +203,7 @@ interface AppState {
     audio?: { url: string },
     researchTraces?: ResearchSearchTrace[],
     researchSources?: ResearchSource[],
+    reasoning?: string,
   ) => void;
   setStreamState: (state: Partial<StreamState>) => void;
   resetStream: () => void;
@@ -449,6 +451,7 @@ export const useAppStore = create<AppState>((set, get) => {
       audio?: { url: string },
       researchTraces?: ResearchSearchTrace[],
       researchSources?: ResearchSource[],
+      reasoning?: string,
     ) => {
       const store = loadConversations();
       const conv = store.conversations[conversationId];
@@ -456,6 +459,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const lastMsg = conv.messages[conv.messages.length - 1];
       if (lastMsg && lastMsg.role === 'assistant') {
         lastMsg.content = content;
+        if (reasoning !== undefined) lastMsg.reasoning = reasoning;
         if (toolCalls) lastMsg.toolCalls = toolCalls;
         if (usage) lastMsg.usage = usage;
         if (telemetry) lastMsg.telemetry = telemetry;

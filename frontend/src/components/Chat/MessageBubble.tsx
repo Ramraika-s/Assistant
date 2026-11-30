@@ -5,7 +5,7 @@ import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import 'katex/dist/katex.min.css';
-import { Copy, Check } from 'lucide-react';
+import { Copy, Check, ChevronDown, ChevronRight, Sparkles } from 'lucide-react';
 import { AudioPlayer } from './AudioPlayer';
 import { ToolCallCard } from './ToolCallCard';
 import { ResearchTimeline } from './ResearchTimeline';
@@ -109,6 +109,42 @@ function CopyMessageButton({ content }: { content: string }) {
   );
 }
 
+function ReasoningBlock({ reasoning, isThinkingLive }: { reasoning: string; isThinkingLive: boolean }) {
+  const [expanded, setExpanded] = useState(isThinkingLive);
+  const open = isThinkingLive || expanded;
+
+  return (
+    <div
+      className="mb-3 rounded-lg overflow-hidden text-xs"
+      style={{
+        background: 'var(--color-bg-secondary)',
+        border: '1px solid var(--color-border)',
+      }}
+    >
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        className="flex items-center gap-1.5 w-full px-3 py-1.5 text-left cursor-pointer"
+        style={{ color: 'var(--color-text-tertiary)' }}
+      >
+        {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        <Sparkles size={12} style={{ color: 'var(--color-accent)' }} />
+        <span className="font-medium">
+          {isThinkingLive ? 'Thinking...' : 'Thought process'}
+        </span>
+      </button>
+      {open && (
+        <div
+          className="px-3 pb-2.5 pt-0.5 whitespace-pre-wrap leading-relaxed max-h-[240px] overflow-y-auto"
+          style={{ color: 'var(--color-text-secondary)' }}
+        >
+          {reasoning}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function MessageBubble({ message, isLive = false }: Props) {
   const isUser = message.role === 'user';
 
@@ -158,6 +194,14 @@ export function MessageBubble({ message, isLive = false }: Props) {
           traces={message.researchTraces ?? []}
           isLive={isLive}
           hasContent={cleanContent.length > 0}
+        />
+      )}
+
+      {/* Live / completed reasoning trace */}
+      {message.reasoning && message.reasoning.trim().length > 0 && (
+        <ReasoningBlock
+          reasoning={message.reasoning}
+          isThinkingLive={isLive && cleanContent.length === 0}
         />
       )}
 

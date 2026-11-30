@@ -270,24 +270,39 @@ def serve(
     selection_model = (
         model_name or config.server.model or config.intelligence.default_model or None
     )
+    from openjarvis.engine._discovery import get_engine as _real_get_engine
+
+    if get_engine is _real_get_engine and engine_key in (None, "llamacpp"):
+        try:
+            from openjarvis.engine.llamacpp_launcher import (
+                bootstrap_default_llamacpp,
+                get_llamacpp_launcher,
+            )
+
+            _launcher = get_llamacpp_launcher()
+            if not _launcher.is_reachable() and _launcher._binary.is_file() and _launcher.list_local_models():
+                console.print(
+                    f"  Local llama.cpp: [cyan]bootstrapping {_launcher.list_local_models()[0]}[/cyan] "
+                    f"(preset={_launcher.context_preset})"
+                )
+            bootstrap_default_llamacpp(
+                selection_model,
+                engine_key=engine_key,
+                default_engine=config.engine.default,
+            )
+        except Exception as exc:
+            logger.debug("Default llama-server bootstrap skipped: %s", exc)
+
     resolved = get_engine(config, engine_key, model=selection_model)
     if resolved is None and engine_key in (None, "llamacpp"):
         try:
-            from openjarvis.engine.llamacpp_launcher import get_llamacpp_launcher
+            from openjarvis.engine.llamacpp_launcher import bootstrap_default_llamacpp
 
-            _launcher = get_llamacpp_launcher()
-            _local_ggufs = _launcher.list_local_models()
-            if _local_ggufs and _launcher._binary.is_file():
-                _target_gguf = (
-                    selection_model
-                    if selection_model and selection_model in _local_ggufs
-                    else _local_ggufs[0]
-                )
-                console.print(
-                    f"  Local llama.cpp: [cyan]starting {_target_gguf}[/cyan] "
-                    f"(preset={_launcher.context_preset})"
-                )
-                _launcher.ensure_running(_target_gguf)
+            if bootstrap_default_llamacpp(
+                selection_model,
+                engine_key=engine_key,
+                default_engine=config.engine.default,
+            ):
                 resolved = get_engine(config, "llamacpp", model=None)
         except Exception as exc:
             logger.debug("Lazy llama-server bootstrap skipped: %s", exc)
@@ -310,12 +325,25 @@ def serve(
     # MultiEngine after local discovery so healthy local fallbacks such as
     # Ollama stay visible even when the configured preferred engine is MLX.
     cloud_engine = None
-    _has_cloud = (
-        os.environ.get("OPENAI_API_KEY")
-        or os.environ.get("ANTHROPIC_API_KEY")
-        or os.environ.get("GEMINI_API_KEY")
-        or os.environ.get("GOOGLE_API_KEY")
-        or os.environ.get("OPENROUTER_API_KEY")
+    try:
+        from openjarvis.server.cloud_router import _load_keys as _load_cloud_keys
+
+        _cloud_keys = _load_cloud_keys()
+    except Exception:
+        _cloud_keys = {}
+    _has_cloud = any(
+        os.environ.get(k) or _cloud_keys.get(k)
+        for k in (
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENROUTER_API_KEY",
+            "MINIMAX_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "ATLASCLOUD_API_KEY",
+            "OPENAI_CODEX_API_KEY",
+        )
     )
     if _has_cloud and engine_name != "cloud":
         try:
@@ -360,11 +388,14 @@ def serve(
         merge_discovered_models(ek, model_ids)
 
     multi_entries = [(engine_name, engine)]
+    seen_keys = {engine_name}
     for discovered_name, discovered_engine in all_engines:
-        if discovered_name != engine_name:
+        if discovered_name not in seen_keys:
             multi_entries.append((discovered_name, discovered_engine))
-    if cloud_engine is not None:
+            seen_keys.add(discovered_name)
+    if cloud_engine is not None and cloud_engine.health() and "cloud" not in seen_keys:
         multi_entries.append(("cloud", cloud_engine))
+        seen_keys.add("cloud")
 
     if len(multi_entries) > 1:
         from openjarvis.engine.multi import MultiEngine

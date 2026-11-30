@@ -222,6 +222,7 @@ export function InputArea() {
     abortRef.current = controller;
 
     let accumulatedContent = '';
+    let accumulatedReasoning = '';
     let usage: TokenUsage | undefined;
     let complexity: { score: number; tier: string; suggested_max_tokens: number } | undefined;
     let audioMeta: { url: string } | undefined;
@@ -241,6 +242,7 @@ export function InputArea() {
       elapsedMs: 0,
       activeToolCalls: [],
       content: '',
+      reasoning: '',
     });
     useAppStore.getState().addLogEntry({
       timestamp: Date.now(),
@@ -436,17 +438,48 @@ export function InputArea() {
             if (data.complexity) complexity = data.complexity;
             audioMeta = audioFromCompletionChunk(data) ?? audioMeta;
             routedEngine = engineFromCompletionChunk(data) ?? routedEngine;
-            if (delta?.content) {
+            if (delta?.reasoning_content) {
               if (!ttftMs) ttftMs = Date.now() - startTime;
-              accumulatedContent += delta.content;
-              setStreamState({ content: accumulatedContent, phase: '' });
-
+              const wasEmpty = accumulatedReasoning.length === 0;
+              accumulatedReasoning += delta.reasoning_content;
+              setStreamState({
+                reasoning: accumulatedReasoning,
+                phase: accumulatedContent ? '' : 'Thinking...',
+              });
               const now = Date.now();
-              if (now - lastFlush >= 80) {
+              if (wasEmpty || now - lastFlush >= 50) {
                 updateLastAssistant(
                   convId,
                   accumulatedContent,
                   toolCalls.length > 0 ? [...toolCalls] : undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  accumulatedReasoning,
+                );
+                lastFlush = now;
+              }
+            }
+            if (delta?.content) {
+              if (!ttftMs) ttftMs = Date.now() - startTime;
+              const wasEmpty = accumulatedContent.length === 0;
+              accumulatedContent += delta.content;
+              setStreamState({ content: accumulatedContent, phase: '' });
+
+              const now = Date.now();
+              if (wasEmpty || now - lastFlush >= 40) {
+                updateLastAssistant(
+                  convId,
+                  accumulatedContent,
+                  toolCalls.length > 0 ? [...toolCalls] : undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  accumulatedReasoning || undefined,
                 );
                 lastFlush = now;
               }
@@ -509,6 +542,7 @@ export function InputArea() {
         audioMeta,
         researchTraces.length > 0 ? researchTraces : undefined,
         researchSourcesByRef.size > 0 ? flushSources() : undefined,
+        accumulatedReasoning || undefined,
       );
       if (timerRef.current) {
         clearInterval(timerRef.current);

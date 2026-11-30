@@ -111,17 +111,13 @@ export function CommandPalette() {
   const desktopKeyStorage = isTauri();
 
   const refreshCloudKeyStatus = useCallback(async () => {
-    if (!desktopKeyStorage) {
-      setCloudKeyStatus({});
-      return;
-    }
     try {
       setCloudKeyStatus(await getCloudKeyStatus());
       setCloudKeyError(null);
     } catch (e: any) {
       setCloudKeyError(e?.message || 'Failed to read cloud key status');
     }
-  }, [desktopKeyStorage]);
+  }, []);
 
   const filtered = tab === 'installed'
     ? (query
@@ -163,8 +159,24 @@ export function CommandPalette() {
       setModelLoading(true);
       addLogEntry({ timestamp: Date.now(), level: 'info', category: 'model', message: `Switching to ${modelId}...` });
       try {
-        if (owner === 'llamacpp' || owner === 'nim') {
+        if (owner === 'llamacpp' || owner === 'nim' || owner === 'cloud') {
           await selectAssistantModel(owner, modelId);
+        } else if (modelId.endsWith('.gguf')) {
+          await selectAssistantModel('llamacpp', modelId);
+        } else if (
+          modelId.startsWith('gpt-') ||
+          modelId.startsWith('o1-') ||
+          modelId.startsWith('o3-') ||
+          modelId.startsWith('o4-') ||
+          modelId.startsWith('claude-') ||
+          modelId.startsWith('gemini-') ||
+          modelId.startsWith('openrouter/') ||
+          modelId.startsWith('atlascloud/') ||
+          modelId.startsWith('MiniMax-') ||
+          modelId.startsWith('deepseek-') ||
+          modelId.includes('/')
+        ) {
+          await selectAssistantModel('auto', modelId);
         } else {
           await preloadModel(modelId, owner);
         }
@@ -384,7 +396,7 @@ export function CommandPalette() {
                       className="flex items-center gap-3 flex-1 min-w-0 text-left cursor-pointer"
                       style={{ background: 'none', border: 'none', padding: 0 }}
                     >
-                      {model.owned_by === 'litellm' ? (
+                      {model.owned_by === 'litellm' || model.owned_by === 'nim' || model.owned_by === 'cloud' ? (
                         <Cloud size={16} style={{ color: isActive ? 'var(--color-accent)' : 'var(--color-text-tertiary)' }} />
                       ) : (
                         <Cpu size={16} style={{ color: isActive ? 'var(--color-accent)' : 'var(--color-text-tertiary)' }} />
@@ -394,13 +406,28 @@ export function CommandPalette() {
                           {model.id}
                         </div>
                       </div>
+                      <span
+                        className="text-[10px] px-1.5 py-0.5 rounded shrink-0"
+                        style={{
+                          background: 'var(--color-bg-tertiary)',
+                          color: 'var(--color-text-tertiary)',
+                        }}
+                      >
+                        {model.owned_by === 'nim'
+                          ? 'NIM'
+                          : model.owned_by === 'cloud' || model.owned_by === 'litellm'
+                          ? 'Cloud'
+                          : model.owned_by === 'llamacpp' || model.id.endsWith('.gguf')
+                          ? 'Local'
+                          : model.owned_by}
+                      </span>
                       {isActive && (
                         <span className="text-[10px] px-2 py-0.5 rounded-full" style={{ background: 'var(--color-accent-subtle)', color: 'var(--color-accent)' }}>
                           Active
                         </span>
                       )}
                     </button>
-                    {model.owned_by !== 'litellm' && (
+                    {model.owned_by !== 'litellm' && model.owned_by !== 'nim' && model.owned_by !== 'cloud' && model.owned_by !== 'llamacpp' && (
                       <button
                         onClick={() => handleDelete(model.id)}
                         disabled={isDeleting}

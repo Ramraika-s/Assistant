@@ -6,8 +6,11 @@ const CLOUD_PREFIXES = [
   'claude-',
   'gemini-',
   'openrouter/',
+  'atlascloud/',
   'MiniMax-',
+  'deepseek-',
   'chatgpt-',
+  'codex/',
 ];
 
 export function engineFromCompletionChunk(data: unknown): string | undefined {
@@ -52,9 +55,14 @@ export function resolveChatEngine({
   // The finish chunk describes the backend that handled this exact request.
   // /v1/info describes only the server's configured wrapper (often "multi").
   if (routedEngine?.trim()) return routedEngine.trim();
+  if (selectedOwner === 'llamacpp' || selectedOwner === 'nim' || selectedOwner === 'cloud' || selectedOwner === 'litellm') {
+    return selectedOwner;
+  }
+  if (serverEngine?.trim() && serverEngine.trim() !== 'multi') return serverEngine.trim();
+  if (selectedModel.endsWith('.gguf')) return 'llamacpp';
+  if (CLOUD_PREFIXES.some((prefix) => selectedModel.startsWith(prefix))) {
+    return 'cloud';
+  }
   if (serverEngine?.trim()) return serverEngine.trim();
-  if (selectedOwner === 'litellm') return 'litellm';
-  return CLOUD_PREFIXES.some((prefix) => selectedModel.startsWith(prefix))
-    ? 'cloud'
-    : 'ollama';
+  return 'ollama';
 }

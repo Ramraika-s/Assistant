@@ -118,8 +118,10 @@ class AgentStreamBridge:
             data["arguments"] = json.dumps(data.get("arguments"))
         return f"event: {name}\ndata: {json.dumps(data)}\n\n"
 
-    def _run_agent(self) -> object:
+    def _run_agent(self, sink=None) -> object:
         """Execute the agent synchronously (called via asyncio.to_thread)."""
+        from openjarvis.agents._stubs import agent_stream_sink
+
         ctx = AgentContext()
         # Build conversation context from prior messages
         if len(self._request.messages) > 1:
@@ -145,7 +147,8 @@ class AgentStreamBridge:
         if self._model:
             self._agent._model = self._model
         try:
-            return self._agent.run(input_text, context=ctx)
+            with agent_stream_sink(sink):
+                return self._agent.run(input_text, context=ctx)
         finally:
             self._agent._model = original_model
 
@@ -157,14 +160,22 @@ class AgentStreamBridge:
         """Async generator that yields SSE-formatted strings."""
         self._subscribe_all()
 
-        # Kick off agent.run() in a background thread
-        loop = asyncio.get_event_loop()
-        agent_task = asyncio.ensure_future(asyncio.to_thread(self._run_agent))
+        # Kick off agent.run() in a background thread with a live stream sink
+        loop = asyncio.get_running_loop()
+
+        def _sink(kind: str, payload: dict) -> None:
+            try:
+                loop.call_soon_threadsafe(self._queue.put_nowait, (kind, payload))
+            except RuntimeError:
+                pass
+
+        agent_task = asyncio.ensure_future(asyncio.to_thread(self._run_agent, _sink))
 
         def _on_done(fut):
             loop.call_soon_threadsafe(self._queue.put_nowait, _DONE)
 
         agent_task.add_done_callback(_on_done)
+        streamed_content_chars = 0
 
         try:
             # Send initial role chunk (OpenAI-compatible)
@@ -190,6 +201,32 @@ class AgentStreamBridge:
                     sse_name = _EVENT_MAP.get(item.event_type)
                     if sse_name:
                         yield self._format_named_event(sse_name, item.data)
+                elif isinstance(item, tuple) and len(item) == 2:
+                    kind, payload = item
+                    text = payload.get("content") or ""
+                    if kind == "reasoning" and text:
+                        r_chunk = ChatCompletionChunk(
+                            id=self._chunk_id,
+                            model=self._model,
+                            choices=[
+                                StreamChoice(
+                                    delta=DeltaMessage(reasoning_content=text),
+                                )
+                            ],
+                        )
+                        yield f"data: {r_chunk.model_dump_json()}\n\n"
+                    elif kind == "token" and text:
+                        streamed_content_chars += len(text)
+                        t_chunk = ChatCompletionChunk(
+                            id=self._chunk_id,
+                            model=self._model,
+                            choices=[
+                                StreamChoice(
+                                    delta=DeltaMessage(content=text),
+                                )
+                            ],
+                        )
+                        yield f"data: {t_chunk.model_dump_json()}\n\n"
 
             # Agent is done -- retrieve result
             try:
@@ -254,7 +291,7 @@ class AgentStreamBridge:
             # in chunks so the OpenAI-compatible streaming response stays
             # consistent with the completed agent run.
             content = agent_result.content or ""
-            if content:
+            if content and streamed_content_chars == 0:
                 words = content.split(" ")
                 for i, word in enumerate(words):
                     token = word if i == 0 else " " + word

@@ -158,9 +158,17 @@ def _ensure_identity_prompt(messages: list[Message], app_config) -> list[Message
 @router.post("/v1/chat/completions")
 async def chat_completions(request_body: ChatCompletionRequest, request: Request):
     """Handle chat completion requests (streaming and non-streaming)."""
+    model = request_body.model
+    try:
+        from openjarvis.server.assistant_routes import ensure_model_provider_for_request
+
+        await asyncio.to_thread(ensure_model_provider_for_request, request.app, model)
+    except Exception:
+        logging.getLogger("openjarvis.server").debug(
+            "Dynamic provider ensure skipped for %r", model, exc_info=True
+        )
     engine = request.app.state.engine
     agent = getattr(request.app.state, "agent", None)
-    model = request_body.model
     use_server_agent = (
         agent is not None
         and not request_body.tools
@@ -739,17 +747,20 @@ async def _handle_agent_stream(
     bus=None,
     memory_service=None,
 ):
-    """Run the configured agent and return its result as an SSE response.
+    """Run the configured agent and stream tokens, reasoning, and tool events live via SSE.
 
-    Agents own the tool-execution loop, which is synchronous today.  Run that
-    loop in a worker thread and stream its final answer once complete.  This
-    keeps ``stream:true`` clients (including the desktop UI) on the same agent
-    and configured toolkit as non-streaming requests instead of bypassing the
-    agent and silently dropping server-side tools.
-
-    Requests that explicitly supply OpenAI ``tools`` continue to use
-    ``_handle_stream_tools`` so their raw tool-call deltas are preserved.
+    Binds an ``agent_stream_sink`` on the worker thread so ``BaseAgent._generate``
+    streams tokens and reasoning incrementally via ``engine.stream_full()`` as
+    they arrive, while forwarding ``EventBus`` tool-call and turn lifecycle
+    events in real time.  Falls back cleanly to emitting ``response.content`` at
+    completion when the agent or engine does not emit live token events (e.g.,
+    structured-protocol agents or mocked unit tests).
     """
+    import json as _json
+
+    from openjarvis.agents._stubs import agent_stream_sink
+    from openjarvis.core.events import Event, EventType
+
     chunk_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     query_text = ""
     for message in reversed(req.messages):
@@ -757,7 +768,72 @@ async def _handle_agent_stream(
             query_text = message.content
             break
 
+    _SSE_EVENT_MAP = {
+        EventType.AGENT_TURN_START: "agent_turn_start",
+        EventType.INFERENCE_START: "inference_start",
+        EventType.INFERENCE_END: "inference_end",
+        EventType.TOOL_CALL_START: "tool_call_start",
+        EventType.TOOL_CALL_END: "tool_call_end",
+    }
+
+    def _format_named_event(name: str, data: dict) -> str:
+        if name == "tool_call_start" and not isinstance(data.get("arguments"), str):
+            data = dict(data)
+            data["arguments"] = _json.dumps(data.get("arguments"))
+        return f"event: {name}\ndata: {_json.dumps(data, default=str)}\n\n"
+
     async def generate():
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        _DONE = object()
+        streamed_content_chars = 0
+
+        # Subscribe to EventBus(es) so tool_call_start/end and turn phases stream live.
+        subscribed_buses: list[tuple[Any, EventType, Any]] = []
+        buses_to_watch: list[Any] = []
+        for candidate_bus in (getattr(agent, "_bus", None), bus):
+            if (
+                candidate_bus is not None
+                and hasattr(candidate_bus, "subscribe")
+                and candidate_bus not in buses_to_watch
+            ):
+                buses_to_watch.append(candidate_bus)
+
+        for target_bus in buses_to_watch:
+            for ev_type, sse_name in _SSE_EVENT_MAP.items():
+                def _make_cb(_sse_name: str):
+                    def _cb(event: Event) -> None:
+                        try:
+                            loop.call_soon_threadsafe(
+                                queue.put_nowait,
+                                ("named_event", (_sse_name, dict(event.data))),
+                            )
+                        except RuntimeError:
+                            pass
+
+                    return _cb
+
+                cb = _make_cb(sse_name)
+                target_bus.subscribe(ev_type, cb)
+                subscribed_buses.append((target_bus, ev_type, cb))
+
+        def _sink(kind: str, payload: dict) -> None:
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, (kind, payload))
+            except RuntimeError:
+                pass
+
+        def _run_with_sink():
+            with agent_stream_sink(_sink):
+                return _handle_agent(
+                    agent,
+                    model,
+                    req,
+                    complexity_info,
+                    trace_store=trace_store,
+                    bus=bus,
+                )
+
         first_chunk = ChatCompletionChunk(
             id=chunk_id,
             model=model,
@@ -765,78 +841,126 @@ async def _handle_agent_stream(
         )
         yield f"data: {first_chunk.model_dump_json()}\n\n"
 
+        agent_task = asyncio.ensure_future(asyncio.to_thread(_run_with_sink))
+
+        def _on_done(_fut):
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, ("done", _DONE))
+            except RuntimeError:
+                pass
+
+        agent_task.add_done_callback(_on_done)
+
         try:
-            response = await asyncio.to_thread(
-                _handle_agent,
-                agent,
-                model,
-                req,
-                complexity_info,
-                trace_store=trace_store,
-                bus=bus,
-            )
-        except Exception as exc:
-            logging.getLogger("openjarvis.server").error(
-                "Agent stream error: %s",
-                exc,
-                exc_info=True,
-            )
-            error_chunk = ChatCompletionChunk(
+            while True:
+                kind, payload = await queue.get()
+                if kind == "done" and payload is _DONE:
+                    break
+                if kind == "named_event":
+                    sse_name, data = payload
+                    yield _format_named_event(sse_name, data)
+                elif kind == "reasoning":
+                    text = payload.get("content") or ""
+                    if text:
+                        r_chunk = ChatCompletionChunk(
+                            id=chunk_id,
+                            model=model,
+                            choices=[
+                                StreamChoice(
+                                    delta=DeltaMessage(reasoning_content=text)
+                                )
+                            ],
+                        )
+                        yield f"data: {r_chunk.model_dump_json()}\n\n"
+                elif kind == "token":
+                    text = payload.get("content") or ""
+                    if text:
+                        streamed_content_chars += len(text)
+                        t_chunk = ChatCompletionChunk(
+                            id=chunk_id,
+                            model=model,
+                            choices=[
+                                StreamChoice(delta=DeltaMessage(content=text))
+                            ],
+                        )
+                        yield f"data: {t_chunk.model_dump_json()}\n\n"
+
+            try:
+                response = agent_task.result()
+            except Exception as exc:
+                logging.getLogger("openjarvis.server").error(
+                    "Agent stream error: %s",
+                    exc,
+                    exc_info=True,
+                )
+                error_chunk = ChatCompletionChunk(
+                    id=chunk_id,
+                    model=model,
+                    choices=[
+                        StreamChoice(
+                            delta=DeltaMessage(
+                                content=f"Sorry, an error occurred: {exc}",
+                            ),
+                            finish_reason="stop",
+                        )
+                    ],
+                )
+                yield f"data: {error_chunk.model_dump_json()}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
+            content = _response_content(response)
+            if content and streamed_content_chars == 0:
+                content_chunk = ChatCompletionChunk(
+                    id=chunk_id,
+                    model=model,
+                    choices=[StreamChoice(delta=DeltaMessage(content=content))],
+                )
+                yield f"data: {content_chunk.model_dump_json()}\n\n"
+
+            finish_chunk = ChatCompletionChunk(
                 id=chunk_id,
                 model=model,
                 choices=[
-                    StreamChoice(
-                        delta=DeltaMessage(
-                            content=f"Sorry, an error occurred: {exc}",
-                        ),
-                        finish_reason="stop",
-                    )
+                    StreamChoice(delta=DeltaMessage(), finish_reason="stop"),
                 ],
             )
-            yield f"data: {error_chunk.model_dump_json()}\n\n"
-            yield "data: [DONE]\n\n"
-            return
+            finish_data = _json.loads(finish_chunk.model_dump_json())
+            finish_data["usage"] = response.usage.model_dump()
+            if complexity_info is not None:
+                finish_data["complexity"] = complexity_info.model_dump()
+            agent_engine = getattr(agent, "_engine", None)
+            if agent_engine is not None:
+                routed_key = _engine_key_for_model(agent_engine, model)
+                if routed_key:
+                    finish_data.setdefault("telemetry", {})
+                    finish_data["telemetry"]["engine"] = routed_key
+            # ``_handle_agent`` already decided whether THIS run produced audio.
+            # Streaming used to drop that, leaving clients no way to tell a digest
+            # reply from any other, so the desktop UI asked /api/digest instead --
+            # a global question that says a digest exists, not that this answer is
+            # one. Carry the per-response answer here, like usage and complexity.
+            audio_meta = response.choices[0].message.audio if response.choices else None
+            if audio_meta is not None:
+                finish_data["audio"] = audio_meta.model_dump()
+            yield f"data: {_json.dumps(finish_data)}\n\n"
 
-        content = _response_content(response)
-        if content:
-            content_chunk = ChatCompletionChunk(
-                id=chunk_id,
-                model=model,
-                choices=[StreamChoice(delta=DeltaMessage(content=content))],
+            _record_completed_exchange(
+                memory_service,
+                query_text,
+                content,
+                bus=bus,
+                source="server.chat.stream",
             )
-            yield f"data: {content_chunk.model_dump_json()}\n\n"
-
-        import json as _json
-
-        finish_chunk = ChatCompletionChunk(
-            id=chunk_id,
-            model=model,
-            choices=[
-                StreamChoice(delta=DeltaMessage(), finish_reason="stop"),
-            ],
-        )
-        finish_data = _json.loads(finish_chunk.model_dump_json())
-        finish_data["usage"] = response.usage.model_dump()
-        if complexity_info is not None:
-            finish_data["complexity"] = complexity_info.model_dump()
-        # ``_handle_agent`` already decided whether THIS run produced audio.
-        # Streaming used to drop that, leaving clients no way to tell a digest
-        # reply from any other, so the desktop UI asked /api/digest instead --
-        # a global question that says a digest exists, not that this answer is
-        # one. Carry the per-response answer here, like usage and complexity.
-        audio_meta = response.choices[0].message.audio if response.choices else None
-        if audio_meta is not None:
-            finish_data["audio"] = audio_meta.model_dump()
-        yield f"data: {_json.dumps(finish_data)}\n\n"
-
-        _record_completed_exchange(
-            memory_service,
-            query_text,
-            content,
-            bus=bus,
-            source="server.chat.stream",
-        )
-        yield "data: [DONE]\n\n"
+            yield "data: [DONE]\n\n"
+        finally:
+            for target_bus, ev_type, cb in subscribed_buses:
+                try:
+                    target_bus.unsubscribe(ev_type, cb)
+                except Exception:
+                    pass
+            if not agent_task.done():
+                agent_task.cancel()
 
     return StreamingResponse(
         generate(),
@@ -1033,23 +1157,73 @@ async def _handle_stream(
         )
         yield f"data: {first_chunk.model_dump_json()}\n\n"
 
+        stream_usage: dict[str, Any] | None = None
         try:
+            from openjarvis.agents._stubs import (
+                ThinkTagSplitter,
+                engine_supports_live_stream,
+            )
+
+            splitter = ThinkTagSplitter()
             # Cloud models → direct cloud API (reads keys from disk).
-            # Local models → engine.stream() first so mock engines work in
-            # tests.  Fall back to stream_local() only when the engine would
-            # mis-route the request to a cloud backend (MultiEngine routing
-            # confusion), which is detected by checking the routed engine's
-            # is_cloud attribute.
+            # Local models → engine.stream_full() when supported (gives live
+            # reasoning + usage), otherwise engine.stream() so mock engines work
+            # in tests. Fall back to stream_local() only when a real MultiEngine
+            # would mis-route a local model to a cloud backend.
             if use_cloud:
                 token_iter = stream_cloud(
                     model, messages, req.temperature, req.max_tokens
                 )
+                async for token in token_iter:
+                    for kind, piece in splitter.feed(token):
+                        if kind == "reasoning":
+                            r_chunk = ChatCompletionChunk(
+                                id=chunk_id,
+                                model=model,
+                                choices=[
+                                    StreamChoice(
+                                        delta=DeltaMessage(reasoning_content=piece),
+                                    )
+                                ],
+                            )
+                            yield f"data: {r_chunk.model_dump_json()}\n\n"
+                        elif piece:
+                            full_content += piece
+                            chunk = ChatCompletionChunk(
+                                id=chunk_id,
+                                model=model,
+                                choices=[
+                                    StreamChoice(
+                                        delta=DeltaMessage(content=piece),
+                                    )
+                                ],
+                            )
+                            yield f"data: {chunk.model_dump_json()}\n\n"
+                for kind, piece in splitter.flush():
+                    if kind == "reasoning":
+                        r_chunk = ChatCompletionChunk(
+                            id=chunk_id,
+                            model=model,
+                            choices=[
+                                StreamChoice(
+                                    delta=DeltaMessage(reasoning_content=piece),
+                                )
+                            ],
+                        )
+                        yield f"data: {r_chunk.model_dump_json()}\n\n"
+                    elif piece:
+                        full_content += piece
+                        chunk = ChatCompletionChunk(
+                            id=chunk_id,
+                            model=model,
+                            choices=[
+                                StreamChoice(
+                                    delta=DeltaMessage(content=piece),
+                                )
+                            ],
+                        )
+                        yield f"data: {chunk.model_dump_json()}\n\n"
             else:
-                # Use engine.stream() by default (preserves mock-engine
-                # compatibility in tests).  Only fall back to stream_local()
-                # when a real MultiEngine would mis-route the local model to a
-                # cloud backend — detected via isinstance so mocks are not
-                # accidentally matched.
                 _use_local_fallback = False
                 try:
                     from openjarvis.engine.multi import MultiEngine
@@ -1066,6 +1240,91 @@ async def _handle_stream(
                     token_iter = stream_local(
                         model, messages, req.temperature, req.max_tokens
                     )
+                    async for token in token_iter:
+                        full_content += token
+                        chunk = ChatCompletionChunk(
+                            id=chunk_id,
+                            model=model,
+                            choices=[
+                                StreamChoice(
+                                    delta=DeltaMessage(content=token),
+                                )
+                            ],
+                        )
+                        yield f"data: {chunk.model_dump_json()}\n\n"
+                elif engine_supports_live_stream(engine):
+                    async for sc in engine.stream_full(
+                        messages,
+                        model=model,
+                        temperature=req.temperature,
+                        max_tokens=req.max_tokens,
+                    ):
+                        if getattr(sc, "reasoning", None):
+                            r_chunk = ChatCompletionChunk(
+                                id=chunk_id,
+                                model=model,
+                                choices=[
+                                    StreamChoice(
+                                        delta=DeltaMessage(
+                                            reasoning_content=sc.reasoning
+                                        ),
+                                    )
+                                ],
+                            )
+                            yield f"data: {r_chunk.model_dump_json()}\n\n"
+                        if sc.content:
+                            for kind, piece in splitter.feed(sc.content):
+                                if kind == "reasoning":
+                                    r_chunk = ChatCompletionChunk(
+                                        id=chunk_id,
+                                        model=model,
+                                        choices=[
+                                            StreamChoice(
+                                                delta=DeltaMessage(
+                                                    reasoning_content=piece
+                                                ),
+                                            )
+                                        ],
+                                    )
+                                    yield f"data: {r_chunk.model_dump_json()}\n\n"
+                                elif piece:
+                                    full_content += piece
+                                    chunk = ChatCompletionChunk(
+                                        id=chunk_id,
+                                        model=model,
+                                        choices=[
+                                            StreamChoice(
+                                                delta=DeltaMessage(content=piece),
+                                            )
+                                        ],
+                                    )
+                                    yield f"data: {chunk.model_dump_json()}\n\n"
+                        if sc.usage:
+                            stream_usage = dict(sc.usage)
+                    for kind, piece in splitter.flush():
+                        if kind == "reasoning":
+                            r_chunk = ChatCompletionChunk(
+                                id=chunk_id,
+                                model=model,
+                                choices=[
+                                    StreamChoice(
+                                        delta=DeltaMessage(reasoning_content=piece),
+                                    )
+                                ],
+                            )
+                            yield f"data: {r_chunk.model_dump_json()}\n\n"
+                        elif piece:
+                            full_content += piece
+                            chunk = ChatCompletionChunk(
+                                id=chunk_id,
+                                model=model,
+                                choices=[
+                                    StreamChoice(
+                                        delta=DeltaMessage(content=piece),
+                                    )
+                                ],
+                            )
+                            yield f"data: {chunk.model_dump_json()}\n\n"
                 else:
                     token_iter = engine.stream(
                         messages,
@@ -1073,18 +1332,18 @@ async def _handle_stream(
                         temperature=req.temperature,
                         max_tokens=req.max_tokens,
                     )
-            async for token in token_iter:
-                full_content += token
-                chunk = ChatCompletionChunk(
-                    id=chunk_id,
-                    model=model,
-                    choices=[
-                        StreamChoice(
-                            delta=DeltaMessage(content=token),
+                    async for token in token_iter:
+                        full_content += token
+                        chunk = ChatCompletionChunk(
+                            id=chunk_id,
+                            model=model,
+                            choices=[
+                                StreamChoice(
+                                    delta=DeltaMessage(content=token),
+                                )
+                            ],
                         )
-                    ],
-                )
-                yield f"data: {chunk.model_dump_json()}\n\n"
+                        yield f"data: {chunk.model_dump_json()}\n\n"
         except Exception as exc:
             # Surface errors as a content chunk so the frontend can
             # display them instead of silently failing.
@@ -1155,6 +1414,8 @@ async def _handle_stream(
         # including the explicit local fallback around a stale MultiEngine map.
         finish_dict.setdefault("telemetry", {})
         finish_dict["telemetry"]["engine"] = actual_telemetry_engine
+        if stream_usage:
+            finish_dict["usage"] = stream_usage
 
         if complexity_info is not None:
             finish_dict["complexity"] = complexity_info.model_dump()
