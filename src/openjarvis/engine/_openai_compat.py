@@ -369,7 +369,10 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
 
     def list_models(self) -> List[str]:
         try:
-            resp = self._client.get(f"{self._api_prefix}/models")
+            resp = self._client.get(
+                f"{self._api_prefix}/models",
+                timeout=min(getattr(self, "_timeout", 4.0), 4.0),
+            )
             resp.raise_for_status()
         except (
             httpx.ConnectError,

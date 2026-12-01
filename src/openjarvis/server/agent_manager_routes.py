@@ -1878,9 +1878,11 @@ def create_agent_manager_router(
 
         cfg = dict(req.config or {})
         if req.channel_type == "telegram":
+            from openjarvis.channels._stubs import ChannelStatus
             from openjarvis.channels.telegram import (
                 TelegramChannel,
                 TelegramUnifiedBridge,
+                normalize_bot_token,
                 parse_allowed_chat_ids,
                 validate_bot_token,
             )
@@ -1888,12 +1890,22 @@ def create_agent_manager_router(
             try:
                 allowed = parse_allowed_chat_ids(cfg.get("allowed_chat_ids", ""))
             except ValueError as exc:
+                logger.warning(
+                    "Telegram allowed_chat_ids rejected for agent %s: %s",
+                    agent_id,
+                    exc,
+                )
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-            bot_token = str(cfg.get("bot_token", "") or "").strip()
+            bot_token = normalize_bot_token(cfg.get("bot_token", ""))
             try:
                 bot_info = await asyncio.to_thread(validate_bot_token, bot_token)
             except ValueError as exc:
+                logger.warning(
+                    "Telegram bot_token validation failed for agent %s: %s",
+                    agent_id,
+                    exc,
+                )
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
             cfg["bot_token"] = bot_token
@@ -1901,7 +1913,39 @@ def create_agent_manager_router(
             if bot_info.get("username"):
                 cfg["bot_username"] = bot_info["username"]
 
-            # Remove prior telegram bindings on this agent before saving fresh config
+            # Stop any existing Telegram poller before starting the new one
+            old_ch = getattr(request.app.state, "telegram_channel", None)
+            if old_ch is not None:
+                try:
+                    await asyncio.to_thread(old_ch.disconnect)
+                except Exception:
+                    pass
+                request.app.state.telegram_channel = None
+                request.app.state.telegram_bridge = None
+
+            channel = TelegramChannel(
+                bot_token=bot_token,
+                allowed_chat_ids=cfg["allowed_chat_ids"],
+                bus=getattr(request.app.state, "bus", None),
+            )
+            bridge = TelegramUnifiedBridge(request.app, channel)
+            channel.on_message(bridge.handle_incoming_sync)
+            channel.connect()
+            if channel.status() == ChannelStatus.ERROR:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Telegram poller could not acquire telegram.lock because "
+                        "another poller is still shutting down. Retry in a few seconds."
+                    ),
+                )
+
+            # Remove prior telegram bindings across agents so boot restoration
+            # stays unique
+            for ag in manager.list_agents(include_archived=True):
+                for existing in manager.list_channel_bindings(ag["id"]):
+                    if existing.get("channel_type") == "telegram":
+                        manager.unbind_channel(existing["id"])
             for existing in manager.list_channel_bindings(agent_id):
                 if existing.get("channel_type") == "telegram":
                     manager.unbind_channel(existing["id"])
@@ -1912,23 +1956,6 @@ def create_agent_manager_router(
                 config=cfg,
                 routing_mode=req.routing_mode,
             )
-
-            # Stop any existing Telegram poller before starting the new one
-            old_ch = getattr(request.app.state, "telegram_channel", None)
-            if old_ch is not None:
-                try:
-                    await asyncio.to_thread(old_ch.disconnect)
-                except Exception:
-                    pass
-
-            channel = TelegramChannel(
-                bot_token=bot_token,
-                allowed_chat_ids=cfg["allowed_chat_ids"],
-                bus=getattr(request.app.state, "bus", None),
-            )
-            bridge = TelegramUnifiedBridge(request.app, channel)
-            channel.on_message(bridge.handle_incoming_sync)
-            channel.connect()
             request.app.state.telegram_channel = channel
             request.app.state.telegram_bridge = bridge
             return _mask_binding(binding)

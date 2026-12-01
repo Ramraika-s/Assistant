@@ -9,6 +9,15 @@ import { stripThinkTags } from '../../lib/message-text';
 import { Sparkles, PanelRightOpen, PanelRightClose, Database, MessageSquare, X, Cpu, Cloud, Loader2 } from 'lucide-react';
 import { listConnectors } from '../../lib/connectors-api';
 import { ContextWindowSelector, type LocalContextPreset } from '../ContextWindowSelector';
+import { isCloudModelId, inferModelProvider } from '../../lib/model-capabilities';
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectTrigger,
+} from '../ui/select';
 import { compactConversation, fetchAssistantModels, selectAssistantModel, setLocalContextPreset } from '../../lib/api';
 
 function getGreeting(): string {
@@ -138,41 +147,16 @@ export function ChatArea() {
 
   const isEmpty = messages.length === 0 && !isCurrentChatStreaming;
 
-  const isCloudId = (id: string, owner?: string) =>
-    owner === 'nim' ||
-    owner === 'cloud' ||
-    owner === 'litellm' ||
-    id.startsWith('gpt-') ||
-    id.startsWith('chatgpt-') ||
-    id.startsWith('o1-') ||
-    id.startsWith('o3-') ||
-    id.startsWith('o4-') ||
-    id.startsWith('claude-') ||
-    id.startsWith('gemini-') ||
-    id.startsWith('openrouter/') ||
-    id.startsWith('atlascloud/') ||
-    id.startsWith('MiniMax-') ||
-    id.startsWith('deepseek-') ||
-    id.includes('/');
-
   const selectedOwner = models.find((m) => m.id === selectedModel)?.owned_by;
-  const isCloudModel = selectedModel ? isCloudId(selectedModel, selectedOwner) : false;
+  const isCloudModel = selectedModel ? isCloudModelId(selectedModel, selectedOwner) : false;
 
-  const localModels = models.filter((m) => !isCloudId(m.id, m.owned_by));
-  const cloudModels = models.filter((m) => isCloudId(m.id, m.owned_by));
+  const localModels = models.filter((m) => !isCloudModelId(m.id, m.owned_by));
+  const cloudModels = models.filter((m) => isCloudModelId(m.id, m.owned_by));
 
   const handleQuickModelSwitch = async (nextModelId: string) => {
     if (!nextModelId || nextModelId === selectedModel) return;
     const match = models.find((m) => m.id === nextModelId);
-    const owner = match?.owned_by;
-    const provider: 'llamacpp' | 'nim' | 'cloud' | 'auto' =
-      owner === 'llamacpp' || nextModelId.endsWith('.gguf')
-        ? 'llamacpp'
-        : owner === 'nim'
-        ? 'nim'
-        : owner === 'cloud'
-        ? 'cloud'
-        : 'auto';
+    const provider = inferModelProvider(nextModelId, match?.owned_by);
 
     setSelectedModel(nextModelId);
     setModelLoading(true);
@@ -244,50 +228,88 @@ export function ChatArea() {
       <div className="flex items-center justify-between gap-2 px-3 py-1.5 shrink-0 flex-wrap">
         <div className="flex items-center gap-2 flex-wrap">
           {models.length > 0 && (
-            <div
-              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs"
-              style={{
-                background: 'var(--color-bg-secondary)',
-                border: '1px solid var(--color-border)',
-                color: 'var(--color-text)',
+            <Select
+              value={selectedModel}
+              disabled={isCurrentChatStreaming || modelLoading}
+              onValueChange={(value) => {
+                if (typeof value === 'string' && value) {
+                  void handleQuickModelSwitch(value);
+                }
               }}
-              title="Switch between local llama.cpp and cloud API models mid-chat"
             >
-              {modelLoading ? (
-                <Loader2 size={12} className="animate-spin shrink-0" style={{ color: 'var(--color-accent)' }} />
-              ) : isCloudModel ? (
-                <Cloud size={12} className="shrink-0" style={{ color: 'var(--color-accent)' }} />
-              ) : (
-                <Cpu size={12} className="shrink-0" style={{ color: 'var(--color-accent)' }} />
-              )}
-              <select
+              <SelectTrigger
                 aria-label="Active model"
-                value={selectedModel}
-                disabled={isCurrentChatStreaming || modelLoading}
-                onChange={(e) => void handleQuickModelSwitch(e.target.value)}
-                className="bg-transparent outline-none text-xs max-w-[230px] truncate cursor-pointer disabled:opacity-50"
-                style={{ color: 'var(--color-text)' }}
+                size="sm"
+                className="h-7 px-2 text-xs max-w-[260px] gap-1.5 cursor-pointer"
+                style={{
+                  background: 'var(--color-bg-secondary)',
+                  borderColor: 'var(--color-border)',
+                  color: 'var(--color-text)',
+                }}
+                title="Switch between local llama.cpp and cloud API models mid-chat"
+              >
+                {modelLoading ? (
+                  <Loader2 size={12} className="animate-spin shrink-0" style={{ color: 'var(--color-accent)' }} />
+                ) : isCloudModel ? (
+                  <Cloud size={12} className="shrink-0" style={{ color: 'var(--color-accent)' }} />
+                ) : (
+                  <Cpu size={12} className="shrink-0" style={{ color: 'var(--color-accent)' }} />
+                )}
+                <span className="truncate flex-1 text-left">
+                  {selectedModel || 'Select model'}
+                </span>
+              </SelectTrigger>
+              <SelectContent
+                align="start"
+                alignItemWithTrigger={false}
+                sideOffset={6}
+                className="w-auto min-w-[280px] max-w-[420px] max-h-80 border shadow-lg"
+                style={{
+                  background: 'var(--color-surface)',
+                  borderColor: 'var(--color-border)',
+                  color: 'var(--color-text)',
+                }}
               >
                 {localModels.length > 0 && (
-                  <optgroup label="Local (llama.cpp)">
+                  <SelectGroup>
+                    <SelectLabel
+                      className="text-[11px] font-medium px-2 py-1"
+                      style={{ color: 'var(--color-text-secondary)' }}
+                    >
+                      Local (llama.cpp)
+                    </SelectLabel>
                     {localModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.id}
-                      </option>
+                      <SelectItem
+                        key={m.id}
+                        value={m.id}
+                        className="text-xs py-1.5 pl-2 pr-8 rounded-md cursor-pointer"
+                      >
+                        <span className="truncate">{m.id}</span>
+                      </SelectItem>
                     ))}
-                  </optgroup>
+                  </SelectGroup>
                 )}
                 {cloudModels.length > 0 && (
-                  <optgroup label="Cloud API">
+                  <SelectGroup>
+                    <SelectLabel
+                      className="text-[11px] font-medium px-2 py-1 mt-1"
+                      style={{ color: 'var(--color-text-secondary)' }}
+                    >
+                      Cloud API
+                    </SelectLabel>
                     {cloudModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.id}
-                      </option>
+                      <SelectItem
+                        key={m.id}
+                        value={m.id}
+                        className="text-xs py-1.5 pl-2 pr-8 rounded-md cursor-pointer"
+                      >
+                        <span className="truncate">{m.id}</span>
+                      </SelectItem>
                     ))}
-                  </optgroup>
+                  </SelectGroup>
                 )}
-              </select>
-            </div>
+              </SelectContent>
+            </Select>
           )}
           {selectedModel && (
             <ContextWindowSelector
@@ -320,7 +342,7 @@ export function ChatArea() {
         >
           <Database size={16} style={{ color: 'var(--color-accent)', flexShrink: 0 }} />
           <span style={{ color: 'var(--color-text-secondary)', flex: 1 }}>
-            Connect your data sources (Gmail, iMessage, Slack, etc.) to get personalized answers.
+            Connect your data sources (Gmail, Calendar, Local Files, Obsidian, etc.) to get personalized answers.
           </span>
           <button
             onClick={() => navigate('/data-sources')}

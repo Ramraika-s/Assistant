@@ -313,3 +313,76 @@ class TestModelsEndpointExtended:
         assert resp.status_code == 200
         assert [m["id"] for m in resp.json()["data"]] == ["qwen3.5:4b"]
         mock_to_thread.assert_awaited_once_with(engine.list_models)
+
+
+def test_nim_list_models_bounds_timeout_and_caches(monkeypatch):
+    import time
+
+    import httpx
+
+    from openjarvis.engine.nim import NIMEngine
+
+    monkeypatch.setenv("NIM_API_KEY", "nvapi-test-key")
+    monkeypatch.setenv("NIM_MODEL_KEYS", '{"custom/nim-model": "nvapi-model-key"}')
+    eng = NIMEngine(timeout=600.0)
+
+    calls: list[float] = []
+
+    class _Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": [{"id": "minimaxai/minimax-m3.1-flash"}]}
+
+    def _fast_get(url, *, headers=None, timeout=None):
+        calls.append(timeout)
+        return _Resp()
+
+    eng._client.get = _fast_get  # type: ignore[method-assign]
+    first = eng.list_models()
+    assert first == ["custom/nim-model", "minimaxai/minimax-m3.1-flash"]
+    assert calls and calls[0] <= 4.0
+
+    # Cached call avoids hitting remote again
+    second = eng.list_models()
+    assert second == first
+    assert len(calls) == 1
+
+    # On cache expiry + ReadTimeout, fall back gracefully to configured + cached
+    eng._cached_remote_at = time.monotonic() - 400.0
+
+    def _timeout_get(url, *, headers=None, timeout=None):
+        raise httpx.ReadTimeout("upstream slow")
+
+    eng._client.get = _timeout_get  # type: ignore[method-assign]
+    fallback = eng.list_models()
+    assert fallback == ["custom/nim-model", "minimaxai/minimax-m3.1-flash"]
+    eng.close()
+
+
+def test_models_list_handles_timeout_cleanly():
+    import asyncio
+
+    engine = _make_engine(models=["qwen3.5:4b"])
+    app = create_app(engine, "qwen3.5:4b")
+    client = TestClient(app)
+
+    async def _raise_timeout(coro, timeout=None):
+        close = getattr(coro, "close", None)
+        if callable(close):
+            close()
+        raise asyncio.TimeoutError
+
+    with (
+        patch("openjarvis.server.routes.asyncio.wait_for", side_effect=_raise_timeout),
+        patch(
+            "openjarvis.server.cloud_router.list_local_models",
+            new_callable=AsyncMock,
+            return_value=["local-gguf"],
+        ),
+    ):
+        resp = client.get("/v1/models")
+
+    assert resp.status_code == 200
+    assert [m["id"] for m in resp.json()["data"]] == ["local-gguf"]

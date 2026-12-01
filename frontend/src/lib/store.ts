@@ -18,22 +18,25 @@ import type {
 import type { ManagedAgent, ServerConversation, ServerConversationMessage } from './api';
 import type { SyncStatus } from '../types/connectors';
 import {
+  apiFetch,
   listServerConversations,
   createServerConversation,
   getServerConversation,
   patchServerConversation,
   deleteServerConversation,
   appendServerMessage,
-  getConversationEventsUrl,
 } from './api';
 import { isEmbedOnlyModel } from './model-capabilities';
+import { splitThinkTags } from './message-text';
 import { serializeToolCallArguments } from './tool-call';
 
 function mapServerMessage(m: ServerConversationMessage): ChatMessage {
+  const parsed = splitThinkTags(m.content || '');
   return {
     id: m.id,
     role: m.role,
     content: m.content,
+    reasoning: parsed.reasoning || undefined,
     timestamp: (m.created_at || 0) * 1000,
     context: m.context ?? undefined,
     telemetry:
@@ -43,6 +46,24 @@ function mapServerMessage(m: ServerConversationMessage): ChatMessage {
           tokens_per_sec: m.tok_per_sec ?? undefined,
           total_ms: m.latency_ms ?? undefined,
         }
+        : undefined,
+  };
+}
+
+function mergeChatMessage(existing: ChatMessage | undefined, incoming: ChatMessage): ChatMessage {
+  if (!existing) return incoming;
+  return {
+    ...existing,
+    ...incoming,
+    reasoning: incoming.reasoning || existing.reasoning,
+    toolCalls: existing.toolCalls ?? incoming.toolCalls,
+    usage: existing.usage ?? incoming.usage,
+    audio: existing.audio ?? incoming.audio,
+    researchTraces: existing.researchTraces ?? incoming.researchTraces,
+    researchSources: existing.researchSources ?? incoming.researchSources,
+    telemetry:
+      existing.telemetry || incoming.telemetry
+        ? { ...existing.telemetry, ...incoming.telemetry }
         : undefined,
   };
 }
@@ -388,131 +409,314 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     connectConversationEvents: () => {
-      if (typeof EventSource === 'undefined') return () => { };
-      let es: EventSource | null = null;
-      let hadError = false;
-      try {
-        es = new EventSource(getConversationEventsUrl());
-      } catch {
+      if (typeof fetch === 'undefined' || typeof AbortController === 'undefined') {
         return () => { };
       }
+
+      let stopped = false;
+      let activeController: AbortController | null = null;
+      let retryTimer: ReturnType<typeof setTimeout> | null = null;
+      let needsResync = false;
 
       const refreshActiveAndList = () => {
         get().syncConversationsFromServer().catch(() => { });
       };
 
-      es.onopen = () => {
-        // Reconnect resync: after sleep or server restart, pull missed Telegram messages
-        if (hadError) {
-          hadError = false;
+      const dispatchEvent = (evType: string, rawData: string) => {
+        if (evType === 'message_streaming') {
+          try {
+            const data = JSON.parse(rawData);
+            const cid = data.conversation_id as string | undefined;
+            const streamMsgId = (data.message_id as string | undefined) || (cid ? `stream-${cid}` : undefined);
+            const convMeta = data.conversation as ServerConversation | undefined;
+            if (!cid || !streamMsgId) return;
+
+            const content = typeof data.content === 'string' ? data.content : '';
+            const reasoning = typeof data.reasoning === 'string' ? data.reasoning : '';
+            const status = typeof data.status === 'string' ? data.status : 'streaming';
+            const now = Date.now();
+            const streamingMsg: ChatMessage = {
+              id: streamMsgId,
+              role: 'assistant',
+              content,
+              reasoning: reasoning || undefined,
+              timestamp: now,
+            };
+
+            const upsertStreaming = (list: ChatMessage[]): ChatMessage[] => {
+              const existingIdx = list.findIndex((m) => m.id === streamMsgId);
+              if (existingIdx >= 0) {
+                const next = [...list];
+                next[existingIdx] = { ...next[existingIdx], ...streamingMsg, timestamp: next[existingIdx].timestamp };
+                return next;
+              }
+              return [...list, streamingMsg];
+            };
+
+            const state = get();
+            const updatedConvs = [...state.conversations];
+            const idx = updatedConvs.findIndex((c) => c.id === cid);
+            if (idx >= 0) {
+              const existing = updatedConvs[idx];
+              updatedConvs[idx] = {
+                ...existing,
+                ...(convMeta
+                  ? mapServerConversation(convMeta)
+                  : { updatedAt: Math.max(existing.updatedAt, now) }),
+                messages: upsertStreaming(existing.messages),
+              };
+            } else if (convMeta) {
+              updatedConvs.unshift({
+                ...mapServerConversation(convMeta),
+                messages: [streamingMsg],
+              });
+            }
+            updatedConvs.sort((a, b) => b.updatedAt - a.updatedAt);
+
+            if (state.activeId === cid) {
+              const isStillStreaming = status === 'streaming';
+              set({
+                conversations: updatedConvs,
+                messages: upsertStreaming(state.messages),
+                streamState: isStillStreaming
+                  ? {
+                      ...state.streamState,
+                      conversationId: cid,
+                      isStreaming: true,
+                      phase: '',
+                      content,
+                      reasoning,
+                    }
+                  : { ...INITIAL_STREAM },
+              });
+            } else {
+              set({ conversations: updatedConvs });
+            }
+          } catch {
+            // ignore malformed SSE frame
+          }
+          return;
+        }
+
+        if (evType === 'message_created') {
+          try {
+            const data = JSON.parse(rawData);
+            const cid = data.conversation_id as string | undefined;
+            const msg = data.message as ServerConversationMessage | undefined;
+            const convMeta = data.conversation as ServerConversation | undefined;
+            const replacesId = data.replaces_message_id as string | undefined;
+            if (!cid || !msg) return;
+
+            const mappedMsg = mapServerMessage(msg);
+            const mergeCreated = (list: ChatMessage[]): ChatMessage[] => {
+              const already = list.some((m) => m.id === mappedMsg.id);
+              if (already) {
+                return list.map((m) =>
+                  m.id === mappedMsg.id ? mergeChatMessage(m, mappedMsg) : m,
+                );
+              }
+              if (replacesId && list.some((m) => m.id === replacesId)) {
+                return list.map((m) =>
+                  m.id === replacesId ? mergeChatMessage(m, mappedMsg) : m,
+                );
+              }
+              return [...list, mappedMsg];
+            };
+
+            const state = get();
+            const updatedConvs = [...state.conversations];
+            const idx = updatedConvs.findIndex((c) => c.id === cid);
+            if (idx >= 0) {
+              const existing = updatedConvs[idx];
+              updatedConvs[idx] = {
+                ...existing,
+                ...(convMeta
+                  ? mapServerConversation(convMeta)
+                  : { updatedAt: Math.max(existing.updatedAt, mappedMsg.timestamp) }),
+                messages: mergeCreated(existing.messages),
+              };
+            } else if (convMeta) {
+              updatedConvs.unshift({
+                ...mapServerConversation(convMeta),
+                messages: [mappedMsg],
+              });
+            }
+            updatedConvs.sort((a, b) => b.updatedAt - a.updatedAt);
+
+            if (state.activeId === cid) {
+              const shouldClearStream =
+                mappedMsg.role === 'assistant' && state.streamState.conversationId === cid;
+              set({
+                conversations: updatedConvs,
+                messages: mergeCreated(state.messages),
+                ...(shouldClearStream ? { streamState: { ...INITIAL_STREAM } } : {}),
+              });
+            } else {
+              set({ conversations: updatedConvs });
+            }
+          } catch {
+            // ignore malformed SSE frame
+          }
+          return;
+        }
+
+        if (evType === 'conversation_updated' || evType === 'extraction_completed') {
           refreshActiveAndList();
+          return;
         }
-      };
 
-      es.onerror = () => {
-        hadError = true;
-      };
+        if (evType === 'conversation_deleted') {
+          try {
+            const data = JSON.parse(rawData);
+            const cid = data.conversation_id as string | undefined;
+            if (!cid) return;
+            const next = get().conversations.filter((c) => c.id !== cid);
+            const activeId = get().activeId === cid ? (next[0]?.id ?? null) : get().activeId;
+            set({ conversations: next, activeId });
+          } catch {
+            // ignore
+          }
+          return;
+        }
 
-      es.addEventListener('message_created', (ev: MessageEvent) => {
-        try {
-          const data = JSON.parse(ev.data);
-          const cid = data.conversation_id as string | undefined;
-          const msg = data.message as ServerConversationMessage | undefined;
-          const convMeta = data.conversation as ServerConversation | undefined;
-          if (!cid || !msg) return;
-
-          const mappedMsg = mapServerMessage(msg);
-          const state = get();
-          let updatedConvs = [...state.conversations];
-          const idx = updatedConvs.findIndex((c) => c.id === cid);
-          if (idx >= 0) {
-            const existing = updatedConvs[idx];
-            const already = existing.messages.some((m) => m.id === mappedMsg.id);
-            const nextMsgs = already ? existing.messages : [...existing.messages, mappedMsg];
-            updatedConvs[idx] = {
-              ...existing,
-              ...(convMeta ? mapServerConversation(convMeta) : {}),
-              messages: nextMsgs,
+        if (evType === 'indexing_progress') {
+          try {
+            const data = JSON.parse(rawData) as Partial<SyncStatus> & {
+              connector_id?: string;
+              processed_chunks?: number;
+              total_chunks?: number;
             };
-          } else if (convMeta) {
-            updatedConvs.unshift({
-              ...mapServerConversation(convMeta),
-              messages: [mappedMsg],
-            });
-          }
-          updatedConvs.sort((a, b) => b.updatedAt - a.updatedAt);
-
-          if (state.activeId === cid) {
-            const alreadyInActive = state.messages.some((m) => m.id === mappedMsg.id);
-            set({
-              conversations: updatedConvs,
-              messages: alreadyInActive ? state.messages : [...state.messages, mappedMsg],
-            });
-          } else {
-            set({ conversations: updatedConvs });
-          }
-        } catch {
-          // ignore malformed SSE frame
-        }
-      });
-
-      es.addEventListener('conversation_updated', () => {
-        refreshActiveAndList();
-      });
-
-      es.addEventListener('conversation_deleted', (ev: MessageEvent) => {
-        try {
-          const data = JSON.parse(ev.data);
-          const cid = data.conversation_id as string | undefined;
-          if (!cid) return;
-          const next = get().conversations.filter((c) => c.id !== cid);
-          const activeId = get().activeId === cid ? (next[0]?.id ?? null) : get().activeId;
-          set({ conversations: next, activeId });
-        } catch {
-          // ignore
-        }
-      });
-
-      es.addEventListener('extraction_completed', () => {
-        refreshActiveAndList();
-      });
-
-      es.addEventListener('indexing_progress', (ev: MessageEvent) => {
-        try {
-          const data = JSON.parse(ev.data) as Partial<SyncStatus> & {
-            connector_id?: string;
-            processed_chunks?: number;
-            total_chunks?: number;
-          };
-          const cid = data.connector_id;
-          if (!cid) return;
-          set((state) => {
-            const prev = state.indexingProgress[cid];
-            return {
-              indexingProgress: {
-                ...state.indexingProgress,
-                [cid]: {
-                  state: (data.state as SyncStatus['state']) ?? prev?.state ?? 'syncing',
-                  items_synced: data.items_synced ?? data.processed_chunks ?? prev?.items_synced ?? 0,
-                  items_total: data.items_total ?? data.total_chunks ?? prev?.items_total ?? 0,
-                  new_items_synced: data.new_items_synced ?? prev?.new_items_synced ?? null,
-                  last_sync: data.last_sync ?? prev?.last_sync ?? null,
-                  oldest_item_date: data.oldest_item_date ?? prev?.oldest_item_date ?? null,
-                  error: data.error !== undefined ? data.error : (prev?.error ?? null),
+            const cid = data.connector_id;
+            if (!cid) return;
+            set((state) => {
+              const prev = state.indexingProgress[cid];
+              return {
+                indexingProgress: {
+                  ...state.indexingProgress,
+                  [cid]: {
+                    state: (data.state as SyncStatus['state']) ?? prev?.state ?? 'syncing',
+                    items_synced: data.items_synced ?? data.processed_chunks ?? prev?.items_synced ?? 0,
+                    items_total: data.items_total ?? data.total_chunks ?? prev?.items_total ?? 0,
+                    new_items_synced: data.new_items_synced ?? prev?.new_items_synced ?? null,
+                    last_sync: data.last_sync ?? prev?.last_sync ?? null,
+                    oldest_item_date: data.oldest_item_date ?? prev?.oldest_item_date ?? null,
+                    error: data.error !== undefined ? data.error : (prev?.error ?? null),
+                  },
                 },
-              },
-            };
-          });
-        } catch {
-          // ignore malformed SSE frame
+              };
+            });
+          } catch {
+            // ignore malformed SSE frame
+          }
         }
-      });
+      };
+
+      const consumeFrames = (chunkBuffer: string): string => {
+        const normalized = chunkBuffer.replace(/\r\n/g, '\n');
+        let rest = normalized;
+        let sepIdx = rest.indexOf('\n\n');
+        while (sepIdx >= 0) {
+          const rawFrame = rest.slice(0, sepIdx);
+          rest = rest.slice(sepIdx + 2);
+          let evType = 'message';
+          const dataLines: string[] = [];
+          for (const line of rawFrame.split('\n')) {
+            if (!line || line.startsWith(':')) continue;
+            if (line.startsWith('event:')) {
+              evType = line.slice(6).trim() || 'message';
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+          if (dataLines.length > 0) {
+            dispatchEvent(evType, dataLines.join('\n'));
+          }
+          sepIdx = rest.indexOf('\n\n');
+        }
+        return rest;
+      };
+
+      const waitDelay = (ms: number, signal: AbortSignal) =>
+        new Promise<void>((resolve) => {
+          if (stopped || signal.aborted) {
+            resolve();
+            return;
+          }
+          const onAbort = () => {
+            if (retryTimer !== null) clearTimeout(retryTimer);
+            resolve();
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          retryTimer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, ms);
+        });
+
+      const pump = async () => {
+        let retryMs = 1500;
+        while (!stopped) {
+          const controller = new AbortController();
+          activeController = controller;
+          try {
+            const res = await apiFetch('/v1/conversations/events', {
+              headers: { Accept: 'text/event-stream' },
+              signal: controller.signal,
+            });
+            if (!res.ok || !res.body) {
+              needsResync = true;
+              throw new Error(`SSE HTTP ${res.status}`);
+            }
+            if (needsResync) {
+              needsResync = false;
+              refreshActiveAndList();
+            }
+            retryMs = 1500;
+
+            const reader = res.body.getReader();
+            const onStreamAbort = () => {
+              void reader.cancel().catch(() => { });
+            };
+            controller.signal.addEventListener('abort', onStreamAbort, { once: true });
+            const decoder = new TextDecoder();
+            let buffer = '';
+            try {
+              while (!stopped) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buffer = consumeFrames(buffer + decoder.decode(value, { stream: true }));
+              }
+              buffer = consumeFrames(buffer + decoder.decode());
+            } finally {
+              controller.signal.removeEventListener('abort', onStreamAbort);
+            }
+            if (!stopped) needsResync = true;
+          } catch {
+            if (stopped) break;
+            needsResync = true;
+            await waitDelay(retryMs, controller.signal);
+            retryMs = Math.min(retryMs * 2, 15000);
+          }
+        }
+      };
+
+      const onAuthUpdated = () => {
+        if (stopped) return;
+        needsResync = true;
+        activeController?.abort();
+      };
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('openjarvis-auth-updated', onAuthUpdated);
+      }
+
+      void pump();
 
       return () => {
-        try {
-          es?.close();
-        } catch {
-          // ignore
+        stopped = true;
+        if (retryTimer !== null) clearTimeout(retryTimer);
+        activeController?.abort();
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('openjarvis-auth-updated', onAuthUpdated);
         }
       };
     },

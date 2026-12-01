@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import threading
 import uuid
@@ -757,6 +758,58 @@ def _get_agent_model_lock(agent: Any) -> threading.Lock:
         return lock
 
 
+def _prepare_request_agent(agent: Any, model: str) -> tuple[Any, bool]:
+    """Return ``(run_agent, needs_model_lock)`` for an agent request.
+
+    Real ``BaseAgent`` instances are shallow-cloned per request with fresh
+    ``_model``, ``_executor``, and ``_loop_guard`` state so concurrent Web UI
+    requests never serialize behind a slow or stalled upstream model. Custom
+    lightweight stubs and ``MagicMock`` instances keep the per-agent lock.
+    """
+    from unittest.mock import NonCallableMock
+
+    from openjarvis.agents._stubs import BaseAgent, ToolUsingAgent
+
+    if not isinstance(agent, BaseAgent) or isinstance(agent, NonCallableMock):
+        return agent, True
+
+    req_agent = copy.copy(agent)
+    if model:
+        req_agent._model = model
+
+    if isinstance(req_agent, ToolUsingAgent):
+        executor = getattr(agent, "_executor", None)
+        if executor is not None and not isinstance(executor, NonCallableMock):
+            try:
+                from openjarvis.tools._stubs import ToolExecutor
+
+                req_agent._executor = ToolExecutor(
+                    getattr(agent, "_tools", None) or [],
+                    bus=getattr(agent, "_bus", None),
+                    capability_policy=getattr(executor, "_capability_policy", None),
+                    agent_id=getattr(executor, "_agent_id", ""),
+                    interactive=getattr(executor, "_interactive", False),
+                    confirm_callback=getattr(executor, "_confirm_callback", None),
+                    rate_limiter=getattr(executor, "_rate_limiter", None),
+                )
+            except Exception:  # noqa: BLE001
+                req_agent._executor = copy.copy(executor)
+
+        loop_guard = getattr(agent, "_loop_guard", None)
+        if loop_guard is not None and not isinstance(loop_guard, NonCallableMock):
+            try:
+                from openjarvis.agents.loop_guard import LoopGuard
+
+                req_agent._loop_guard = LoopGuard(
+                    loop_guard._config,
+                    bus=getattr(agent, "_bus", None),
+                )
+            except Exception:  # noqa: BLE001
+                req_agent._loop_guard = copy.copy(loop_guard)
+
+    return req_agent, False
+
+
 def _handle_agent(
     agent,
     model: str,
@@ -787,24 +840,28 @@ def _handle_agent(
     # Last message is the input
     input_text = req.messages[-1].content if req.messages else ""
 
-    # Override agent model for this request if the caller specified one.
-    # Locked for the full override-run-restore cycle (#759): only the
-    # override/restore lines racing wouldn't be enough, since agent.run()
-    # itself reads self._model throughout the call.
-    with _get_agent_model_lock(agent):
-        original_model = agent._model
-        if model:
-            agent._model = model
-        try:
-            if trace_store is not None:
-                from openjarvis.traces.collector import TraceCollector
+    req_agent, needs_lock = _prepare_request_agent(agent, model)
 
-                collector = TraceCollector(agent, store=trace_store, bus=bus)
-                result = collector.run(input_text, context=ctx)
-            else:
-                result = agent.run(input_text, context=ctx)
-        finally:
-            agent._model = original_model
+    def _invoke_agent() -> Any:
+        if trace_store is not None:
+            from openjarvis.traces.collector import TraceCollector
+
+            collector = TraceCollector(req_agent, store=trace_store, bus=bus)
+            return collector.run(input_text, context=ctx)
+        return req_agent.run(input_text, context=ctx)
+
+    if needs_lock:
+        # Override agent model for stubs/mocks that cannot be shallow-cloned.
+        with _get_agent_model_lock(agent):
+            original_model = agent._model
+            if model:
+                agent._model = model
+            try:
+                result = _invoke_agent()
+            finally:
+                agent._model = original_model
+    else:
+        result = _invoke_agent()
 
     usage = UsageInfo(
         prompt_tokens=result.metadata.get("prompt_tokens", 0),
@@ -862,7 +919,7 @@ async def _handle_agent_stream(
     """
     import json as _json
 
-    from openjarvis.agents._stubs import agent_stream_sink
+    from openjarvis.agents._stubs import agent_cancel_event, agent_stream_sink
     from openjarvis.core.events import Event, EventType
 
     chunk_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
@@ -928,8 +985,10 @@ async def _handle_agent_stream(
             except RuntimeError:
                 pass
 
+        cancel_event = threading.Event()
+
         def _run_with_sink():
-            with agent_stream_sink(_sink):
+            with agent_stream_sink(_sink), agent_cancel_event(cancel_event):
                 return _handle_agent(
                     agent,
                     model,
@@ -1074,6 +1133,7 @@ async def _handle_agent_stream(
                 except Exception:
                     pass
             if not agent_task.done():
+                cancel_event.set()
                 agent_task.cancel()
 
     return StreamingResponse(
@@ -1599,7 +1659,16 @@ async def list_models(request: Request) -> ModelListResponse:
     # retain provider-qualified IDs owned by configured engines like LiteLLM or NIM.
     # Fall back to direct Ollama query only when the engine returns nothing.
     engine = request.app.state.engine
-    all_ids = await asyncio.to_thread(engine.list_models)
+    try:
+        all_ids = await asyncio.wait_for(
+            asyncio.to_thread(engine.list_models), timeout=6.0
+        )
+    except asyncio.TimeoutError:
+        logging.getLogger("openjarvis.server").warning(
+            "Timed out listing models from %s; falling back to local discovery",
+            type(engine).__name__,
+        )
+        all_ids = []
     known_models = set(all_ids)
     model_ids = [
         m

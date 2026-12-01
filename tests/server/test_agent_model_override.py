@@ -116,3 +116,111 @@ def test_model_lock_registry_does_not_retain_idle_locks_or_agents():
 
     assert agent_ref() is None
     assert agent_id not in _agent_model_locks
+
+
+def test_real_agent_requests_do_not_block_behind_slow_model():
+    from openjarvis.agents.orchestrator import OrchestratorAgent
+    from openjarvis.engine._stubs import StreamChunk
+
+    slow_entered = threading.Event()
+    release_slow = threading.Event()
+
+    class _ConcurrentEngine:
+        engine_id = "multi"
+
+        def list_models(self):
+            return ["slow-cloud", "fast-local"]
+
+        def generate(self, messages, *, model: str, **kwargs):
+            if model == "slow-cloud":
+                slow_entered.set()
+                release_slow.wait(timeout=5.0)
+                return {"content": "slow-done", "usage": {}}
+            return {"content": f"fast:{model}", "usage": {}}
+
+        async def stream_full(self, messages, *, model: str, **kwargs):
+            if model == "slow-cloud":
+                slow_entered.set()
+                while not release_slow.is_set():
+                    await __import__("asyncio").sleep(0.02)
+                yield StreamChunk(content="slow-done", finish_reason="stop")
+            else:
+                yield StreamChunk(content=f"fast:{model}", finish_reason="stop")
+
+    agent = OrchestratorAgent(_ConcurrentEngine(), "fast-local")
+    slow_box: list[str] = []
+
+    def _run_slow():
+        resp = _handle_agent(agent, "slow-cloud", _make_request("slow-cloud", "slow"))
+        slow_box.append(resp.choices[0].message.content)
+
+    t_slow = threading.Thread(target=_run_slow)
+    t_slow.start()
+    assert slow_entered.wait(timeout=2.0)
+
+    # Fast local request must finish immediately without waiting for slow-cloud.
+    t0 = time.monotonic()
+    fast_resp = _handle_agent(agent, "fast-local", _make_request("fast-local", "hi"))
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 1.0
+    assert fast_resp.choices[0].message.content == "fast:fast-local"
+    assert agent._model == "fast-local"
+
+    release_slow.set()
+    t_slow.join(timeout=2.0)
+    assert slow_box == ["slow-done"]
+
+
+def test_agent_cancel_event_aborts_stream_immediately():
+    import asyncio
+
+    from openjarvis.agents._stubs import (
+        _stream_generate_sync,
+        agent_cancel_event,
+    )
+    from openjarvis.core.types import Message, Role
+    from openjarvis.engine._stubs import StreamChunk
+
+    started = threading.Event()
+    closed = threading.Event()
+
+    class _HangingStreamEngine:
+        engine_id = "nim"
+
+        async def stream_full(self, messages, *, model: str, **kwargs):
+            try:
+                yield StreamChunk(content="partial")
+                started.set()
+                await asyncio.sleep(30.0)
+                yield StreamChunk(content=" never", finish_reason="stop")
+            finally:
+                closed.set()
+
+    cancel_ev = threading.Event()
+    seen: list[tuple[str, str]] = []
+
+    def _trigger_cancel():
+        assert started.wait(timeout=2.0)
+        cancel_ev.set()
+
+    canceller = threading.Thread(target=_trigger_cancel)
+    canceller.start()
+
+    t0 = time.monotonic()
+    with agent_cancel_event(cancel_ev):
+        res = _stream_generate_sync(
+            _HangingStreamEngine(),
+            [Message(role=Role.USER, content="hi")],
+            model="slow-cloud",
+            temperature=0.7,
+            max_tokens=64,
+            sink=lambda kind, payload: seen.append((kind, payload.get("content", ""))),
+        )
+    elapsed = time.monotonic() - t0
+    canceller.join(timeout=2.0)
+
+    assert elapsed < 1.0
+    assert closed.is_set()
+    assert res["finish_reason"] == "cancelled"
+    assert res["content"] == "partial"

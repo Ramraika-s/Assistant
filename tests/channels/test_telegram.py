@@ -303,7 +303,7 @@ class TestDisconnectStopsRealListener:
         ch.disconnect()
 
         mock_loop.call_soon_threadsafe.assert_called_once_with(async_stop_event.set)
-        mock_thread.join.assert_called_once()
+        mock_thread.join.assert_called_once_with(timeout=15.0)
         assert ch._listener_thread is None
         assert ch.status() == ChannelStatus.DISCONNECTED
 

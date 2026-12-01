@@ -444,12 +444,39 @@ async def patch_assistant_settings(body: AssistantSettingsPatch) -> Dict[str, An
 
 
 @router.get("/models")
-async def list_assistant_models() -> Dict[str, Any]:
+async def list_assistant_models(request: Request) -> Dict[str, Any]:
     """List local GGUF models, configured cloud API models, and context state."""
     launcher = get_llamacpp_launcher()
     st = launcher.status()
     providers = _collect_configured_cloud_providers()
     key_status = _collect_cloud_key_status()
+
+    # Include live discovered NIM models (e.g. when global NIM_API_KEY is used
+    # without per-model NIM_MODEL_KEYS entries).
+    try:
+        from openjarvis.engine.multi import MultiEngine
+
+        outer = getattr(request.app.state, "engine", None)
+        _, _, inner = _unwrap_engine(outer)
+        discovered_nim: List[str] = []
+        if isinstance(inner, MultiEngine):
+            if not inner._model_key_map:
+                inner._refresh_map()
+            discovered_nim = [
+                mid for mid, key in inner._model_key_map.items() if key == "nim"
+            ]
+        elif getattr(inner, "engine_id", "") == "nim":
+            discovered_nim = [str(m) for m in (inner.list_models() or [])]
+        if discovered_nim and "nim" in providers:
+            existing_nim = providers["nim"]["models"]
+            seen_nim = set(existing_nim)
+            merged_nim = list(existing_nim) + [
+                m for m in discovered_nim if m not in seen_nim
+            ]
+            providers["nim"]["models"] = merged_nim
+            providers["nim"]["connected"] = True
+    except Exception:
+        pass
 
     all_cloud_models: List[str] = []
     model_owners: Dict[str, str] = {}
@@ -536,6 +563,18 @@ def _build_provider_engine(provider: str, host: Optional[str] = None) -> Any:
     raise ValueError(f"Unsupported provider: {provider!r}")
 
 
+def _is_global_nim_model(model: str) -> bool:
+    """Return True if *model* looks like an ``org/model`` NIM ID with NIM key set."""
+    if (
+        "/" not in model
+        or model.endswith(".gguf")
+        or model.startswith(("openrouter/", "atlascloud/", "codex/"))
+    ):
+        return False
+    _inject_cloud_env_from_files()
+    return bool(os.environ.get("NIM_API_KEY", "").strip())
+
+
 def _infer_provider(model: str) -> str:
     """Infer whether *model* belongs to ``llamacpp``, ``nim``, or ``cloud``."""
     launcher = get_llamacpp_launcher()
@@ -548,6 +587,14 @@ def _infer_provider(model: str) -> str:
             return "nim"
     except Exception:
         pass
+    if _is_global_nim_model(model):
+        try:
+            from openjarvis.server.cloud_router import get_provider
+
+            if get_provider(model) in (None, "openrouter"):
+                return "nim"
+        except Exception:
+            return "nim"
     try:
         from openjarvis.server.cloud_router import is_cloud_model
 
@@ -591,6 +638,16 @@ def ensure_model_provider_for_request(app: Any, model: str) -> None:
     except Exception:
         pass
 
+    if _is_global_nim_model(model):
+        try:
+            from openjarvis.server.cloud_router import get_provider
+
+            if get_provider(model) in (None, "openrouter"):
+                _ensure_provider_engine(app, "nim")
+                return
+        except Exception:
+            pass
+
     try:
         from openjarvis.server.cloud_router import is_cloud_model
 
@@ -608,6 +665,7 @@ def ensure_model_provider_for_request(app: Any, model: str) -> None:
                 candidate = CloudEngine()
                 if candidate.can_serve(model):
                     _ensure_provider_engine(app, "cloud")
+            return
     except Exception:
         pass
 

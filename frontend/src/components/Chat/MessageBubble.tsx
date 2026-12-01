@@ -13,7 +13,7 @@ import { rehypeCitations } from '../../lib/rehype-citations';
 import { XRayFooter } from './XRayFooter';
 import { SpeakMessageButton } from './SpeakMessageButton';
 import type { ChatMessage, ContextProvenance } from '../../types';
-import { stripThinkTags } from '../../lib/message-text';
+import { splitThinkTags } from '../../lib/message-text';
 
 interface Props {
   message: ChatMessage;
@@ -243,7 +243,10 @@ function ContextProvenanceBadge({ context }: { context: ContextProvenance }) {
 export function MessageBubble({ message, isLive = false }: Props) {
   const isUser = message.role === 'user';
 
-  const cleanContent = useMemo(() => stripThinkTags(message.content), [message.content]);
+  const { reasoning: parsedReasoning, content: cleanContent, isThinking } = useMemo(
+    () => splitThinkTags(message.content, message.reasoning),
+    [message.content, message.reasoning],
+  );
 
   // Build a ref→source lookup once per render. Memoized so the rehype plugin
   // identity stays stable until the source list actually changes.
@@ -293,10 +296,10 @@ export function MessageBubble({ message, isLive = false }: Props) {
       )}
 
       {/* Live / completed reasoning trace */}
-      {message.reasoning && message.reasoning.trim().length > 0 && (
+      {parsedReasoning.length > 0 && (
         <ReasoningBlock
-          reasoning={message.reasoning}
-          isThinkingLive={isLive && cleanContent.length === 0}
+          reasoning={parsedReasoning}
+          isThinkingLive={isLive && (isThinking || cleanContent.length === 0)}
         />
       )}
 

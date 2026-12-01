@@ -18,7 +18,12 @@ import logging
 import re
 from typing import Any, Callable, List, Optional
 
-from openjarvis.agents._stubs import AgentContext, AgentResult, ToolUsingAgent
+from openjarvis.agents._stubs import (
+    AgentContext,
+    AgentResult,
+    ToolUsingAgent,
+    is_agent_cancelled,
+)
 from openjarvis.core.events import EventBus
 from openjarvis.core.registry import AgentRegistry
 from openjarvis.core.types import Message, Role, ToolCall, ToolResult
@@ -217,6 +222,14 @@ class OrchestratorAgent(ToolUsingAgent):
 
             result = self._generate(messages)
             content = result.get("content", "")
+            if result.get("finish_reason") == "cancelled" or is_agent_cancelled():
+                self._emit_turn_end(turns=turns, cancelled=True)
+                return AgentResult(
+                    content=content,
+                    tool_results=all_tool_results,
+                    turns=turns,
+                    metadata={"cancelled": True},
+                )
 
             parsed = self._parse_structured_response(content)
 
@@ -455,6 +468,24 @@ class OrchestratorAgent(ToolUsingAgent):
 
             content = result.get("content", "")
             raw_tool_calls = result.get("tool_calls", [])
+
+            if result.get("finish_reason") == "cancelled" or is_agent_cancelled():
+                self._emit_turn_end(
+                    turns=turns,
+                    content_length=len(content),
+                    cancelled=True,
+                )
+                return AgentResult(
+                    content=content,
+                    tool_results=all_tool_results,
+                    turns=turns,
+                    metadata={
+                        "prompt_tokens": total_prompt_tokens,
+                        "completion_tokens": total_completion_tokens,
+                        "total_tokens": total_prompt_tokens + total_completion_tokens,
+                        "cancelled": True,
+                    },
+                )
 
             # No tool calls -> check continuation, then final answer
             if not raw_tool_calls:

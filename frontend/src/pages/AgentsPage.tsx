@@ -9,6 +9,7 @@ import {
   fetchAgentChannels,
   bindAgentChannel,
   unbindAgentChannel,
+  validateMessagingChannelConfig,
   fetchTemplates,
   createManagedAgent,
   pauseManagedAgent,
@@ -64,6 +65,7 @@ import { listConnectors, connectSource } from '../lib/connectors-api';
 import type { ToolCallInfo } from '../types';
 import { ToolCallCard } from '../components/Chat/ToolCallCard';
 import { getAgentSchedule, normalizeAgentSchedule } from '../lib/agent-schedule';
+import { MessagingChannelFields, type MessagingChannelField } from '../components/MessagingChannelFields';
 
 // ---------------------------------------------------------------------------
 // Status helpers
@@ -2340,21 +2342,13 @@ function InlineConnectForm({
 // Messaging tab component
 // ---------------------------------------------------------------------------
 
-interface ChannelField {
-  key: string;
-  label: string;
-  placeholder: string;
-  type?: 'text' | 'password';
-  required?: boolean;
-}
-
 interface MessagingChannelConfig {
   type: string;
   name: string;
   icon: string;
   description: string;
   setupSteps: string[];
-  fields: ChannelField[];
+  fields: MessagingChannelField[];
   activeLabel: (cfg: Record<string, unknown>) => string;
   howToUse: (cfg: Record<string, unknown>) => string;
 }
@@ -2372,7 +2366,7 @@ const MESSAGING_CHANNELS: MessagingChannelConfig[] = [
     ],
     fields: [
       { key: 'bot_token', label: 'Bot Token', placeholder: '123456789:AAH...', type: 'password', required: true },
-      { key: 'allowed_chat_ids', label: 'Allowed Chat IDs (comma-separated)', placeholder: '123456789', type: 'text', required: true },
+      { key: 'allowed_chat_ids', label: 'Allowed Chat IDs (numeric IDs, comma-separated, required)', placeholder: '123456789 (get numeric ID from @userinfobot)', type: 'text', required: true },
     ],
     activeLabel: () => 'Connected to Telegram',
     howToUse: () => 'Message your Telegram bot. Use /model, /new, or /extract directly from Telegram.',
@@ -2384,6 +2378,7 @@ function MessagingTab({ agentId }: { agentId: string }) {
   const [setupType, setSetupType] = useState<string | null>(null);
   const [formValues, setFormValues] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
+  const [setupError, setSetupError] = useState('');
 
   const loadBindings = useCallback(() => {
     fetchAgentChannels(agentId).then(setBindings).catch(() => setBindings([]));
@@ -2402,25 +2397,37 @@ function MessagingTab({ agentId }: { agentId: string }) {
     );
     if (missing.length > 0) return;
 
+    const config: Record<string, string> = {};
+    for (const f of ch.fields) {
+      const v = formValues[f.key]?.trim();
+      if (v) config[f.key] = v;
+    }
+    const clientErr = validateMessagingChannelConfig(ch.type, config);
+    if (clientErr) {
+      setSetupError(clientErr);
+      return;
+    }
+
     setLoading(true);
+    setSetupError('');
     try {
-      const config: Record<string, string> = {};
-      for (const f of ch.fields) {
-        const v = formValues[f.key]?.trim();
-        if (v) config[f.key] = v;
-      }
       await bindAgentChannel(agentId, ch.type, config);
       setSetupType(null);
       setFormValues({});
       loadBindings();
-    } catch { /* */ } finally { setLoading(false); }
+    } catch (err: any) {
+      setSetupError(err?.message || 'Failed to connect channel');
+    } finally { setLoading(false); }
   };
 
   const handleRemove = async (bindingId: string) => {
+    setSetupError('');
     try {
       await unbindAgentChannel(agentId, bindingId);
       loadBindings();
-    } catch { /* */ }
+    } catch (err: any) {
+      setSetupError(err?.message || 'Failed to remove channel');
+    }
   };
 
   const inputStyle: React.CSSProperties = {
@@ -2500,6 +2507,7 @@ function MessagingTab({ agentId }: { agentId: string }) {
                   onClick={() => {
                     setSetupType(isSetup ? null : ch.type);
                     setFormValues({});
+                    setSetupError('');
                   }}
                   style={{
                     fontSize: 10, padding: '3px 12px',
@@ -2585,24 +2593,29 @@ function MessagingTab({ agentId }: { agentId: string }) {
                 </div>
 
                 {/* Form fields */}
-                {ch.fields.map((field) => (
-                  <div key={field.key} style={{ marginBottom: 8 }}>
-                    <label style={{
-                      display: 'block', fontSize: 11,
-                      color: 'var(--color-text-secondary)',
-                      marginBottom: 3, fontWeight: 500,
-                    }}>
-                      {field.label}{field.required ? ' *' : ''}
-                    </label>
-                    <input
-                      type={field.type || 'text'}
-                      value={formValues[field.key] || ''}
-                      onChange={(e) => setField(field.key, e.target.value)}
-                      placeholder={field.placeholder}
-                      style={inputStyle}
-                    />
+                <MessagingChannelFields
+                  fields={ch.fields}
+                  values={formValues}
+                  onChange={setField}
+                  inputStyle={inputStyle}
+                />
+
+                {setupError && (
+                  <div
+                    role="alert"
+                    style={{
+                      fontSize: 11,
+                      color: 'var(--color-error)',
+                      background: 'color-mix(in srgb, var(--color-error) 10%, transparent)',
+                      border: '1px solid color-mix(in srgb, var(--color-error) 30%, transparent)',
+                      borderRadius: 5,
+                      padding: '7px 10px',
+                      marginBottom: 8,
+                    }}
+                  >
+                    {setupError}
                   </div>
-                ))}
+                )}
 
                 {/* Connect button */}
                 <button

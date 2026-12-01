@@ -11,6 +11,7 @@ import {
 } from '../../lib/api';
 import { listConnectors, getSyncStatus } from '../../lib/connectors-api';
 import { serializeToolCallArguments } from '../../lib/tool-call';
+import { formatPersistedContent } from '../../lib/message-text';
 import {
   audioFromCompletionChunk,
   engineFromCompletionChunk,
@@ -566,7 +567,9 @@ export function InputArea() {
     } catch (err: any) {
       if (err.name === 'AbortError') {
         // User cancelled or model switch — keep whatever was accumulated
-        if (!accumulatedContent) accumulatedContent = '(Generation stopped)';
+        if (!accumulatedContent && !accumulatedReasoning) {
+          accumulatedContent = '(Generation stopped)';
+        }
       } else {
         const errMsg = err?.message || String(err);
         accumulatedContent =
@@ -580,7 +583,7 @@ export function InputArea() {
       // numbers don't get stuck on the last sample.
       useAppStore.getState().setLiveEnergy(null);
     } finally {
-      if (!accumulatedContent) {
+      if (!accumulatedContent && !accumulatedReasoning) {
         accumulatedContent = 'No response was generated. Please try again.';
       }
       const totalMs = Date.now() - startTime;
@@ -619,11 +622,12 @@ export function InputArea() {
         accumulatedReasoning || undefined,
         contextProvenance,
       );
-      if (accumulatedContent.trim()) {
+      if (accumulatedContent.trim() || accumulatedReasoning.trim()) {
+        const persistedContent = formatPersistedContent(accumulatedContent, accumulatedReasoning);
         appendServerMessage(convId, {
           id: assistantMsg.id,
           role: 'assistant',
-          content: accumulatedContent,
+          content: persistedContent,
           model_id: selectedModel,
           context: contextProvenance,
           tok_per_sec: telemetry.tokens_per_sec,

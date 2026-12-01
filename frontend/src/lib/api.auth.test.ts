@@ -268,6 +268,44 @@ describe('managed agent channels', () => {
       { method: 'DELETE', headers: { Authorization: 'Bearer test-key' } },
     );
   });
+
+  it('surfaces backend detail message when channel binding returns 400', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ detail: 'Invalid Telegram Bot Token (HTTP 401)' }), {
+        status: 400,
+        statusText: 'Bad Request',
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const { bindAgentChannel } = await freshApi();
+
+    await expect(
+      bindAgentChannel('agent-1', 'telegram', { bot_token: 'bad', allowed_chat_ids: '123' }),
+    ).rejects.toThrow('Invalid Telegram Bot Token (HTTP 401)');
+  });
+
+  it('validates telegram chat IDs and bot tokens before request', async () => {
+    const { validateMessagingChannelConfig } = await freshApi();
+
+    expect(
+      validateMessagingChannelConfig('telegram', {
+        bot_token: 'bot123456:AAH_valid_token',
+        allowed_chat_ids: '123456 789012',
+      }),
+    ).toBeNull();
+    expect(
+      validateMessagingChannelConfig('telegram', {
+        bot_token: '123456:AAH_valid_token',
+        allowed_chat_ids: '@myusername',
+      }),
+    ).toContain('@myusername');
+    expect(
+      validateMessagingChannelConfig('telegram', {
+        bot_token: 'missingcolon',
+        allowed_chat_ids: '123456',
+      }),
+    ).toContain('Bot Token looks invalid');
+  });
 });
 
 describe('tool credentials', () => {

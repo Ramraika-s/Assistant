@@ -13,6 +13,7 @@ import contextlib
 import contextvars
 import inspect
 import re
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -40,6 +41,27 @@ def agent_stream_sink(sink: Optional[StreamSink]) -> Iterator[None]:
         yield
     finally:
         _AGENT_STREAM_SINK.reset(token)
+
+
+_AGENT_CANCEL_EVENT: contextvars.ContextVar[Optional[threading.Event]] = (
+    contextvars.ContextVar("openjarvis_agent_cancel_event", default=None)
+)
+
+
+@contextlib.contextmanager
+def agent_cancel_event(event: Optional[threading.Event]) -> Iterator[None]:
+    """Bind a thread-safe cancellation signal for aborting in-flight agent runs."""
+    token = _AGENT_CANCEL_EVENT.set(event)
+    try:
+        yield
+    finally:
+        _AGENT_CANCEL_EVENT.reset(token)
+
+
+def is_agent_cancelled() -> bool:
+    """Return True if the active agent execution context has been aborted."""
+    ev = _AGENT_CANCEL_EVENT.get()
+    return ev is not None and ev.is_set()
 
 
 class ThinkTagSplitter:
@@ -139,6 +161,7 @@ def _stream_generate_sync(
     **gen_kwargs: Any,
 ) -> dict:
     """Run ``engine.stream_full()`` to completion while forwarding deltas to *sink*."""
+    cancel_event = _AGENT_CANCEL_EVENT.get()
 
     async def _collect() -> dict:
         content_parts: List[str] = []
@@ -149,42 +172,65 @@ def _stream_generate_sync(
         tool_results = None
         splitter = ThinkTagSplitter()
 
-        async for chunk in engine.stream_full(
-            messages,
-            model=model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            **gen_kwargs,
-        ):
-            if getattr(chunk, "reasoning", None):
-                sink("reasoning", {"content": chunk.reasoning})
-            if chunk.content:
-                content_parts.append(chunk.content)
-                for kind, piece in splitter.feed(chunk.content):
-                    if piece:
-                        sink(kind, {"content": piece})
-            if chunk.tool_calls:
-                for raw_tc in chunk.tool_calls:
-                    idx = raw_tc.get("index", len(tool_calls_by_index))
-                    entry = tool_calls_by_index.setdefault(
-                        idx,
-                        {"id": "", "name": "", "arguments": ""},
-                    )
-                    if raw_tc.get("id"):
-                        entry["id"] = raw_tc["id"]
-                    fn = raw_tc.get("function") or {}
-                    if fn.get("name"):
-                        entry["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        entry["arguments"] += fn["arguments"]
-            if chunk.finish_reason:
-                finish_reason = chunk.finish_reason
-            if chunk.usage:
-                usage = dict(chunk.usage)
-            if chunk.content_blocks is not None:
-                content_blocks = chunk.content_blocks
-            if chunk.tool_results is not None:
-                tool_results = chunk.tool_results
+        collect_task = asyncio.current_task()
+        watcher_task: Optional[asyncio.Task[None]] = None
+        if cancel_event is not None and collect_task is not None:
+
+            async def _watch_cancel() -> None:
+                while not cancel_event.is_set():
+                    await asyncio.sleep(0.05)
+                collect_task.cancel()
+
+            watcher_task = asyncio.create_task(_watch_cancel())
+
+        try:
+            async for chunk in engine.stream_full(
+                messages,
+                model=model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                **gen_kwargs,
+            ):
+                if cancel_event is not None and cancel_event.is_set():
+                    finish_reason = "cancelled"
+                    break
+                if getattr(chunk, "reasoning", None):
+                    sink("reasoning", {"content": chunk.reasoning})
+                if chunk.content:
+                    content_parts.append(chunk.content)
+                    for kind, piece in splitter.feed(chunk.content):
+                        if piece:
+                            sink(kind, {"content": piece})
+                if chunk.tool_calls:
+                    for raw_tc in chunk.tool_calls:
+                        idx = raw_tc.get("index", len(tool_calls_by_index))
+                        entry = tool_calls_by_index.setdefault(
+                            idx,
+                            {"id": "", "name": "", "arguments": ""},
+                        )
+                        if raw_tc.get("id"):
+                            entry["id"] = raw_tc["id"]
+                        fn = raw_tc.get("function") or {}
+                        if fn.get("name"):
+                            entry["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            entry["arguments"] += fn["arguments"]
+                if chunk.finish_reason:
+                    finish_reason = chunk.finish_reason
+                if chunk.usage:
+                    usage = dict(chunk.usage)
+                if chunk.content_blocks is not None:
+                    content_blocks = chunk.content_blocks
+                if chunk.tool_results is not None:
+                    tool_results = chunk.tool_results
+        except asyncio.CancelledError:
+            if cancel_event is None or not cancel_event.is_set():
+                raise
+            finish_reason = "cancelled"
+        finally:
+            if watcher_task is not None:
+                watcher_task.cancel()
+                await asyncio.gather(watcher_task, return_exceptions=True)
 
         for kind, piece in splitter.flush():
             if piece:
@@ -765,6 +811,8 @@ __all__ = [
     "BaseAgent",
     "ThinkTagSplitter",
     "ToolUsingAgent",
+    "agent_cancel_event",
     "agent_stream_sink",
     "engine_supports_live_stream",
+    "is_agent_cancelled",
 ]

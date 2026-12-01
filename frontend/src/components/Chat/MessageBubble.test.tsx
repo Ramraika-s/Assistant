@@ -5,11 +5,15 @@ vi.mock('./SpeakMessageButton', () => ({ SpeakMessageButton: () => null }));
 vi.mock('./XRayFooter', () => ({ XRayFooter: () => null }));
 
 import { MessageBubble } from './MessageBubble';
+import { splitThinkTags, stripThinkTags } from '../../lib/message-text';
 import type { ChatMessage } from '../../types';
 
-function render(message: Partial<ChatMessage>) {
+function render(message: Partial<ChatMessage>, isLive = false) {
   return renderToStaticMarkup(
-    <MessageBubble message={{ id: 'm1', timestamp: 0, ...message } as ChatMessage} />,
+    <MessageBubble
+      message={{ id: 'm1', timestamp: 0, ...message } as ChatMessage}
+      isLive={isLive}
+    />,
   );
 }
 
@@ -51,5 +55,44 @@ describe('message text direction', () => {
     expect(html).toContain('<th dir="auto">Name</th>');
     expect(html).toContain('<td dir="auto">محتوى</td>');
     expect(html).toContain('<td dir="auto">English</td>');
+  });
+});
+
+describe('think tag dropdown rendering', () => {
+  it('extracts closed and streaming <think> blocks cleanly via splitThinkTags', () => {
+    expect(splitThinkTags('<think>step 1\nstep 2</think>\nFinal answer')).toEqual({
+      reasoning: 'step 1\nstep 2',
+      content: 'Final answer',
+      isThinking: false,
+    });
+    expect(splitThinkTags('<think>thinking live')).toEqual({
+      reasoning: 'thinking live',
+      content: '',
+      isThinking: true,
+    });
+    expect(stripThinkTags('<think>hidden thought</think>\nVisible reply')).toBe('Visible reply');
+  });
+
+  it('renders a collapsible Thought process dropdown for inline <think> tags', () => {
+    const html = render({
+      role: 'assistant',
+      content: '<think>Consider options A and B.</think>\n\nOption B wins.',
+    });
+
+    expect(html).toContain('Thought process');
+    expect(html).toContain('Option B wins.');
+    expect(html).not.toContain('&lt;think&gt;');
+  });
+
+  it('renders Thinking... status while streaming inside an open <think> tag', () => {
+    const html = render(
+      {
+        role: 'assistant',
+        content: '<think>Working through step 1',
+      },
+      true,
+    );
+
+    expect(html).toContain('Thinking...');
   });
 });

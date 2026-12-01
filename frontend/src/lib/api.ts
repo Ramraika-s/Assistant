@@ -239,10 +239,16 @@ export async function fetchModels(): Promise<ModelInfo[]> {
       // Fall through to fetch
     }
   }
-  const res = await apiFetch(`/v1/models`);
-  if (!res.ok) throw new Error(`Failed to fetch models: ${res.status}`);
-  const data = await res.json();
-  return data.data || [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await apiFetch(`/v1/models`, { signal: controller.signal });
+    if (!res.ok) throw new Error(`Failed to fetch models: ${res.status}`);
+    const data = await res.json();
+    return data.data || [];
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function fetchRecommendedModel(): Promise<{ model: string; reason: string }> {
@@ -656,6 +662,47 @@ export async function fetchAgentChannels(agentId: string): Promise<ChannelBindin
   return data.bindings || [];
 }
 
+async function readErrorMessage(res: Response): Promise<string> {
+  const body = await res.json().catch(() => null);
+  if (body && typeof body === 'object') {
+    const detail = (body as { detail?: unknown; error?: unknown }).detail
+      ?? (body as { error?: unknown }).error;
+    if (typeof detail === 'string' && detail.trim()) return detail.trim();
+  }
+  return res.statusText || `Failed: ${res.status}`;
+}
+
+export function validateMessagingChannelConfig(
+  channelType: string,
+  config: Record<string, string>,
+): string | null {
+  if (channelType !== 'telegram') return null;
+  const rawToken = (config.bot_token ?? '').trim().replace(/^['"]|['"]$/g, '');
+  const cleanToken = rawToken.replace(/^bot(?=\d+:[A-Za-z0-9_-]+$)/, '');
+  if (!cleanToken) {
+    return 'Bot Token is required (copy it from @BotFather).';
+  }
+  if (!cleanToken.includes(':')) {
+    return 'Bot Token looks invalid — expected format 123456789:AAH... from @BotFather.';
+  }
+  const parts = (config.allowed_chat_ids ?? '')
+    .split(/[\s,;]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    return 'Allowed Chat IDs is required. Send /start to @userinfobot on Telegram to get your numeric Chat ID.';
+  }
+  const atHandles = parts.filter((p) => p.startsWith('@'));
+  if (atHandles.length > 0) {
+    return `Use numeric Telegram Chat IDs from @userinfobot (e.g. 123456789), not @usernames: ${atHandles.join(', ')}`;
+  }
+  const invalid = parts.filter((p) => !/^-?\d+$/.test(p));
+  if (invalid.length > 0) {
+    return `Allowed Chat IDs must be numeric IDs only (comma-separated, e.g. 123456789); invalid: ${invalid.join(', ')}`;
+  }
+  return null;
+}
+
 export async function bindAgentChannel(
   agentId: string,
   channelType: string,
@@ -670,7 +717,7 @@ export async function bindAgentChannel(
       routing_mode: 'dedicated',
     }),
   });
-  if (!res.ok) throw new Error(`Failed: ${res.status}`);
+  if (!res.ok) throw new Error(await readErrorMessage(res));
   return res.json();
 }
 
@@ -681,7 +728,7 @@ export async function unbindAgentChannel(
   const res = await apiFetch(`/v1/managed-agents/${agentId}/channels/${bindingId}`, {
     method: 'DELETE',
   });
-  if (!res.ok) throw new Error(`Failed: ${res.status}`);
+  if (!res.ok) throw new Error(await readErrorMessage(res));
 }
 
 export async function fetchTemplates(): Promise<AgentTemplate[]> {
@@ -1472,9 +1519,18 @@ export const stageInferenceSource = (
 
 // Assistant v2: local llama.cpp context presets, multi-key NIM listing & /compact
 export async function fetchAssistantModels() {
-  const res = await fetch(`${getBase()}/v1/assistant/models`, { headers: authHeaders() });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch(`${getBase()}/v1/assistant/models`, {
+      headers: authHeaders(),
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function selectAssistantModel(

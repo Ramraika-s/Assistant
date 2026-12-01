@@ -178,6 +178,39 @@ class UnifiedRetriever:
             self._reranker_client = get_reranker_client()
         return self._reranker_client
 
+    @staticmethod
+    def _stores_have_vectors(mstore: Any, kstore: Any) -> bool:
+        """Return True if either store contains (or may contain) vector rows.
+
+        Avoids cold-starting/calling ``llama-embed :8081`` on empty DBs while
+        staying conservative for custom/mock store doubles without ``_conn``.
+        """
+        for store_obj, sql in (
+            (mstore, "SELECT 1 FROM documents WHERE embedding IS NOT NULL LIMIT 1"),
+            (
+                kstore,
+                "SELECT 1 FROM knowledge_chunks WHERE embedding IS NOT NULL "
+                "AND deleted_at IS NULL LIMIT 1",
+            ),
+        ):
+            if store_obj is None:
+                continue
+            conn = getattr(store_obj, "_conn", None)
+            if conn is None:
+                return True
+            try:
+                lock = getattr(store_obj, "_lock", None)
+                if lock is not None:
+                    with lock:
+                        row = conn.execute(sql).fetchone()
+                else:
+                    row = conn.execute(sql).fetchone()
+                if row is not None:
+                    return True
+            except Exception:  # noqa: BLE001
+                return True
+        return False
+
     # -- vector search over KnowledgeStore ----------------------------------
 
     def _search_knowledge_vectors(
@@ -278,9 +311,10 @@ class UnifiedRetriever:
             except Exception:  # noqa: BLE001
                 logger.warning("KnowledgeStore FTS5 retrieval failed", exc_info=True)
 
-        # 1c. Dense vector search via :8081 (best-effort; degrades to FTS5-only)
+        # 1c. Dense vector search via :8081 (skip when both stores have zero vectors)
+        has_vectors = self._stores_have_vectors(mstore, kstore)
         q_vec: Optional[np.ndarray] = None
-        emb_client = self._get_embedding_client()
+        emb_client = self._get_embedding_client() if has_vectors else None
         if emb_client is not None:
             try:
                 raw_q = emb_client.embed_query(query, mrl_dim=self.mrl_dim)

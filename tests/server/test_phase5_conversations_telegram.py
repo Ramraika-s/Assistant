@@ -15,8 +15,13 @@ from openjarvis.channels._stubs import ChannelMessage, ChannelStatus
 from openjarvis.channels.telegram import (
     TelegramChannel,
     TelegramUnifiedBridge,
+    format_persisted_reply,
+    format_telegram_message,
     mask_bot_token,
+    normalize_bot_token,
     parse_allowed_chat_ids,
+    split_telegram_final_messages,
+    split_think_blocks,
     validate_bot_token,
 )
 from openjarvis.memory.store import LocalFactStore
@@ -116,13 +121,21 @@ def test_conversation_routes_and_sse_headers(tmp_path: Path):
 
 def test_telegram_validation_masking_and_flock(tmp_path: Path):
     assert parse_allowed_chat_ids(" 12345 , -100999 ") == ["12345", "-100999"]
+    assert parse_allowed_chat_ids("12345 67890; -100111") == [
+        "12345",
+        "67890",
+        "-100111",
+    ]
     assert parse_allowed_chat_ids([12345, "67890"]) == ["12345", "67890"]
 
     with pytest.raises(ValueError):
         parse_allowed_chat_ids("")
+    with pytest.raises(ValueError, match="not @usernames"):
+        parse_allowed_chat_ids("@myhandle")
     with pytest.raises(ValueError):
         parse_allowed_chat_ids("12345,not_numeric")
 
+    assert normalize_bot_token(' "bot123456:AAH_abc-xyz" ') == "123456:AAH_abc-xyz"
     assert mask_bot_token("123456789:AAH_secret_token_XYZ") == "123456..._XYZ"
 
     fake_resp = MagicMock(status_code=200)
@@ -130,13 +143,18 @@ def test_telegram_validation_masking_and_flock(tmp_path: Path):
         "ok": True,
         "result": {"id": 99, "username": "my_local_bot", "first_name": "Local"},
     }
-    with patch("httpx.get", return_value=fake_resp):
-        info = validate_bot_token("123456:TOKEN")
+    with patch("httpx.get", return_value=fake_resp) as mock_get:
+        info = validate_bot_token("bot123456:TOKEN")
         assert info["username"] == "my_local_bot"
+        assert (
+            mock_get.call_args.args[0]
+            == "https://api.telegram.org/bot123456:TOKEN/getMe"
+        )
 
     bad_resp = MagicMock(status_code=401, text="Unauthorized")
+    bad_resp.json.return_value = {"ok": False, "description": "Unauthorized"}
     with patch("httpx.get", return_value=bad_resp):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="Invalid Telegram Bot Token"):
             validate_bot_token("bad-token")
 
     # Exclusive non-blocking flock prevents a second poller on the same lockfile
@@ -416,3 +434,412 @@ def test_llama_stream_gate_and_batch_indexing_progress(tmp_path: Path, monkeypat
         for e in router_events
     )
     cstore.close()
+
+
+def test_bind_telegram_channel_clears_stale_bindings_and_checks_poller_lock(
+    tmp_path: Path,
+):
+    from openjarvis.agents.manager import AgentManager
+    from openjarvis.server.agent_manager_routes import create_agent_manager_router
+
+    mgr = AgentManager(db_path=tmp_path / "agents.db")
+    old_agent = mgr.create_agent(name="Old", agent_type="orchestrator")
+    mgr.bind_channel(
+        old_agent["id"],
+        channel_type="telegram",
+        config={"bot_token": "111:OLD", "allowed_chat_ids": "123"},
+    )
+    mgr.delete_agent(old_agent["id"])  # archives old_agent
+    new_agent = mgr.create_agent(name="New", agent_type="orchestrator")
+
+    app = FastAPI()
+    agents_router, *_ = create_agent_manager_router(mgr)
+    app.include_router(agents_router)
+    old_ch = MagicMock()
+    app.state.telegram_channel = old_ch
+
+    created_channels: list[MagicMock] = []
+
+    def _fake_channel_ctor(*args, **kwargs):
+        ch = MagicMock()
+        ch.status.return_value = ChannelStatus.CONNECTED
+        created_channels.append(ch)
+        return ch
+
+    with (
+        patch(
+            "openjarvis.channels.telegram.validate_bot_token",
+            return_value={"id": 99, "username": "new_bot", "first_name": "New"},
+        ),
+        patch(
+            "openjarvis.channels.telegram.TelegramChannel",
+            side_effect=_fake_channel_ctor,
+        ),
+        TestClient(app, base_url="http://127.0.0.1") as client,
+    ):
+        resp = client.post(
+            f"/v1/managed-agents/{new_agent['id']}/channels",
+            json={
+                "channel_type": "telegram",
+                "config": {
+                    "bot_token": "222:NEW_TOKEN",
+                    "allowed_chat_ids": "7316922120",
+                },
+            },
+        )
+        assert resp.status_code == 200
+        old_ch.disconnect.assert_called_once()
+        assert mgr.list_channel_bindings(old_agent["id"]) == []
+        assert len(mgr.list_channel_bindings(new_agent["id"])) == 1
+        assert app.state.telegram_channel is created_channels[0]
+
+    # When connect() fails with lock contention (ChannelStatus.ERROR), return 409
+    def _locked_channel_ctor(*args, **kwargs):
+        ch = MagicMock()
+        ch.status.return_value = ChannelStatus.ERROR
+        return ch
+
+    with (
+        patch(
+            "openjarvis.channels.telegram.validate_bot_token",
+            return_value={"id": 99, "username": "new_bot", "first_name": "New"},
+        ),
+        patch(
+            "openjarvis.channels.telegram.TelegramChannel",
+            side_effect=_locked_channel_ctor,
+        ),
+        TestClient(app, base_url="http://127.0.0.1") as client,
+    ):
+        resp_conflict = client.post(
+            f"/v1/managed-agents/{new_agent['id']}/channels",
+            json={
+                "channel_type": "telegram",
+                "config": {
+                    "bot_token": "222:NEW_TOKEN",
+                    "allowed_chat_ids": "7316922120",
+                },
+            },
+        )
+        assert resp_conflict.status_code == 409
+    mgr.close()
+
+
+def test_telegram_bridge_reply_cleaning_timeout_and_typing(tmp_path: Path):
+    assert (
+        TelegramUnifiedBridge._clean_reply_text(
+            {"content": "<think>internal thought</think>\nFinal answer"}
+        )
+        == "<think>internal thought</think>\n\nFinal answer"
+    )
+    assert (
+        TelegramUnifiedBridge._clean_reply_text(
+            {"content": "", "reasoning": "Reasoning fallback"}
+        )
+        == "<think>Reasoning fallback</think>"
+    )
+
+    app = FastAPI()
+    store = ConversationStore(db_path=tmp_path / "conv.db")
+    hub = ConversationEventHub()
+    app.state.conversation_store = store
+    app.state.event_hub = hub
+    app.state.model = "moonshotai/kimi-k3.1-pro"
+
+    published: list[dict] = []
+    hub.publish_threadsafe = published.append  # type: ignore[method-assign]
+
+    class _SlowEngine:
+        engine_id = "nim"
+
+        def list_models(self):
+            return ["moonshotai/kimi-k3.1-pro"]
+
+        def generate(self, messages, *, model: str, **kwargs):
+            assert kwargs.get("max_tokens") == 4096
+            raise asyncio.TimeoutError
+
+    app.state.engine = _SlowEngine()
+    mock_ch = MagicMock(spec=TelegramChannel)
+    bridge = TelegramUnifiedBridge(app, mock_ch)
+
+    async def _run():
+        hub.set_loop(asyncio.get_running_loop())
+        with patch(
+            "openjarvis.server.assistant_routes.ensure_model_provider_for_request"
+        ):
+            return await bridge.handle_incoming_async(
+                ChannelMessage(
+                    channel="telegram",
+                    sender="7316922120",
+                    content="Hello slow model",
+                    conversation_id="7316922120",
+                )
+            )
+
+    reply = asyncio.run(_run())
+    assert "Timed out waiting for response" in reply
+    assert any(
+        ev.get("type") == "message_created"
+        and ev["message"]["role"] == "user"
+        and ev["conversation"]["source"] == "telegram"
+        for ev in published
+    )
+    assert any(
+        ev.get("type") == "message_created"
+        and ev["message"]["role"] == "assistant"
+        and "Timed out waiting for response" in ev["message"]["content"]
+        for ev in published
+    )
+    mock_ch.send_chat_action.assert_called_with("7316922120", "typing")
+    mock_ch.send_chunked_sync.assert_called_once()
+    store.close()
+
+
+def test_assistant_models_includes_discovered_nim_and_infers_provider(
+    monkeypatch,
+):
+    from openjarvis.engine.multi import MultiEngine
+    from openjarvis.server.assistant_routes import _infer_provider
+    from openjarvis.server.assistant_routes import (
+        router as assistant_router,
+    )
+
+    monkeypatch.setenv("NIM_API_KEY", "nvapi-test-global")
+    monkeypatch.setenv("NIM_MODEL_KEYS", "{}")
+
+    assert _infer_provider("moonshotai/kimi-k3.1-pro") == "nim"
+    assert _infer_provider("Huihui-Qwen3.5-4B-abliterated.Q5_K_M.gguf") == "llamacpp"
+
+    local_eng = MagicMock(engine_id="llamacpp")
+    local_eng.list_models.return_value = ["Huihui-Qwen3.5-4B-abliterated.Q5_K_M.gguf"]
+    nim_eng = MagicMock(engine_id="nim")
+    nim_eng.list_models.return_value = ["moonshotai/kimi-k3.1-pro"]
+    multi = MultiEngine([("llamacpp", local_eng), ("nim", nim_eng)])
+
+    app = FastAPI()
+    app.include_router(assistant_router)
+    app.state.engine = multi
+
+    fake_launcher = MagicMock()
+    fake_launcher.status.return_value = {
+        "port": 8080,
+        "available_models": ["Huihui-Qwen3.5-4B-abliterated.Q5_K_M.gguf"],
+        "active_model": "Huihui-Qwen3.5-4B-abliterated.Q5_K_M.gguf",
+        "running": True,
+        "reloading": False,
+        "context_preset": "medium",
+        "context_tokens": 8192,
+        "idle_seconds": 0,
+        "idle_timeout_seconds": 600,
+    }
+
+    with (
+        patch(
+            "openjarvis.server.assistant_routes.get_llamacpp_launcher",
+            return_value=fake_launcher,
+        ),
+        TestClient(app, base_url="http://127.0.0.1") as client,
+    ):
+        resp = client.get("/v1/assistant/models")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert "moonshotai/kimi-k3.1-pro" in body["cloud"]["models"]
+        assert body["cloud"]["model_owners"]["moonshotai/kimi-k3.1-pro"] == "nim"
+
+
+def test_telegram_think_blockquote_formatting():
+    reasoning, answer, is_thinking = split_think_blocks(
+        "<think>Compare a < b & c > d</think>\n**Result:** `ok`"
+    )
+    assert reasoning == "Compare a < b & c > d"
+    assert answer == "**Result:** `ok`"
+    assert is_thinking is False
+
+    html_text, mode, plain_text = format_telegram_message(
+        "<think>Compare a < b & c > d</think>\n**Result:** `ok`", streaming=False
+    )
+    assert mode == "HTML"
+    assert "<blockquote expandable>" in html_text
+    assert "Thought process" in html_text
+    assert "Compare a &lt; b &amp; c &gt; d" in html_text
+    assert "<b>Result:</b> <code>ok</code>" in html_text
+    assert "[Thought process]" in plain_text
+
+    streaming_html, stream_mode, _ = format_telegram_message(
+        "<think>Thinking step 1", streaming=True
+    )
+    assert stream_mode == "HTML"
+    assert "Thinking..." in streaming_html
+
+    long_answer = "A" * 5000
+    segments = split_telegram_final_messages(
+        format_persisted_reply("Short thought", long_answer), max_len=4096
+    )
+    assert len(segments) >= 2
+    assert "<blockquote expandable>" in segments[0][0]
+
+
+def test_telegram_bridge_streams_live_and_preserves_think(tmp_path: Path):
+    from openjarvis.engine._stubs import StreamChunk
+
+    app = FastAPI()
+    store = ConversationStore(db_path=tmp_path / "conv.db")
+    hub = ConversationEventHub()
+    app.state.conversation_store = store
+    app.state.event_hub = hub
+    app.state.model = "Huihui-Qwen3.5-4B-abliterated.Q5_K_M.gguf"
+
+    published: list[dict] = []
+    hub.publish_threadsafe = published.append  # type: ignore[method-assign]
+
+    class _StreamingEngine:
+        engine_id = "llamacpp"
+
+        def list_models(self):
+            return ["Huihui-Qwen3.5-4B-abliterated.Q5_K_M.gguf"]
+
+        async def stream_full(self, messages, *, model: str, **kwargs):
+            yield StreamChunk(content="", reasoning="Step 1")
+            await asyncio.sleep(0.05)
+            yield StreamChunk(content="", reasoning=" & Step 2")
+            await asyncio.sleep(0.05)
+            yield StreamChunk(content="Final **answer**")
+
+    app.state.engine = _StreamingEngine()
+    ch = TelegramChannel(bot_token="123:ABC", allowed_chat_ids="7316922120")
+    edits: list[tuple[int, str, str | None]] = []
+
+    ch.send_chat_action = MagicMock(return_value=True)  # type: ignore[method-assign]
+    ch.send_with_id = MagicMock(return_value=901)  # type: ignore[method-assign]
+
+    def _fake_edit(channel: str, msg_id: int, content: str, **kwargs):
+        edits.append((msg_id, content, kwargs.get("parse_mode")))
+        return True, 0.0
+
+    ch.edit_message_text = _fake_edit  # type: ignore[method-assign]
+    ch.send_chunked_sync = MagicMock(return_value=True)  # type: ignore[method-assign]
+
+    bridge = TelegramUnifiedBridge(app, ch)
+
+    async def _run():
+        hub.set_loop(asyncio.get_running_loop())
+        with patch(
+            "openjarvis.server.assistant_routes.ensure_model_provider_for_request"
+        ):
+            return await bridge.handle_incoming_async(
+                ChannelMessage(
+                    channel="telegram",
+                    sender="7316922120",
+                    content="Think and answer",
+                    conversation_id="7316922120",
+                )
+            )
+
+    reply = asyncio.run(_run())
+    assert reply == "<think>Step 1 & Step 2</think>\n\nFinal **answer**"
+    assert any(ev.get("type") == "message_streaming" for ev in published)
+    final_created = [
+        ev
+        for ev in published
+        if ev.get("type") == "message_created"
+        and ev["message"]["role"] == "assistant"
+    ]
+    assert final_created
+    assert final_created[-1].get("replaces_message_id")
+    assert ch.send_with_id.called
+    assert edits and "<blockquote expandable>" in edits[-1][1]
+    assert "Final <b>answer</b>" in edits[-1][1]
+    store.close()
+
+
+def test_telegram_bridge_stop_command_cancels_stream(tmp_path: Path):
+    from openjarvis.engine._stubs import StreamChunk
+
+    app = FastAPI()
+    store = ConversationStore(db_path=tmp_path / "conv.db")
+    hub = ConversationEventHub()
+    app.state.conversation_store = store
+    app.state.event_hub = hub
+    app.state.model = "moonshotai/kimi-k3.1-pro"
+
+    started = asyncio.Event()
+
+    class _InfiniteStreamEngine:
+        engine_id = "nim"
+
+        def list_models(self):
+            return ["moonshotai/kimi-k3.1-pro"]
+
+        async def stream_full(self, messages, *, model: str, **kwargs):
+            yield StreamChunk(content="", reasoning="Thinking...")
+            yield StreamChunk(content="Partial reply")
+            await asyncio.sleep(0.05)
+            started.set()
+            await asyncio.sleep(30.0)
+            yield StreamChunk(content=" never reached")
+
+    app.state.engine = _InfiniteStreamEngine()
+    ch = TelegramChannel(bot_token="123:ABC", allowed_chat_ids="7316922120")
+    sent_texts: list[str] = []
+    edits: list[str] = []
+
+    ch.send_chat_action = MagicMock(return_value=True)  # type: ignore[method-assign]
+    ch.send_with_id = MagicMock(return_value=777)  # type: ignore[method-assign]
+
+    def _fake_edit(channel: str, msg_id: int, content: str, **kwargs):
+        edits.append(content)
+        return True, 0.0
+
+    def _fake_chunked(chat_id: str, text: str):
+        sent_texts.append(text)
+        return True
+
+    ch.edit_message_text = _fake_edit  # type: ignore[method-assign]
+    ch.send_chunked_sync = _fake_chunked  # type: ignore[method-assign]
+
+    bridge = TelegramUnifiedBridge(app, ch)
+
+    async def _run():
+        hub.set_loop(asyncio.get_running_loop())
+        with patch(
+            "openjarvis.server.assistant_routes.ensure_model_provider_for_request"
+        ):
+            gen_task = asyncio.create_task(
+                bridge.handle_incoming_async(
+                    ChannelMessage(
+                        channel="telegram",
+                        sender="7316922120",
+                        content="Write an essay",
+                        conversation_id="7316922120",
+                    )
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            stop_reply = await bridge.handle_incoming_async(
+                ChannelMessage(
+                    channel="telegram",
+                    sender="7316922120",
+                    content="/stop",
+                    conversation_id="7316922120",
+                )
+            )
+            gen_reply = await gen_task
+            idle_stop = await bridge.handle_incoming_async(
+                ChannelMessage(
+                    channel="telegram",
+                    sender="7316922120",
+                    content="/stop",
+                    conversation_id="7316922120",
+                )
+            )
+            return stop_reply, gen_reply, idle_stop
+
+    stop_reply, gen_reply, idle_stop = asyncio.run(_run())
+    assert stop_reply == "Stopped active generation."
+    assert idle_stop == "No active task is currently running."
+    assert "<think>Thinking...</think>" in gen_reply
+    assert "Partial reply" in gen_reply
+    assert "Stopped." in gen_reply
+    assert any("No active task is currently running." in t for t in sent_texts)
+    assert edits and "Stopped." in edits[-1]
+    store.close()

@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useAppStore, type ThemeMode } from '../lib/store';
 import { deviceTimeZone, listTimeZones, resolveTimeZone, utcOffsetLabel } from '../lib/timezone';
+import { isEmbedOnlyModel, isCloudModelId, inferModelProvider } from '../lib/model-capabilities';
 import {
   checkHealth,
   fetchSpeechHealth,
@@ -26,6 +27,8 @@ import {
   fetchAssistantModels,
   fetchAssistantSettings,
   patchAssistantSettings,
+  selectAssistantModel,
+  fetchServerInfo,
   setLocalContextPreset,
   fetchToolCredentialStatus,
   saveToolCredentials,
@@ -323,12 +326,47 @@ const themeOptions: { value: ThemeMode; label: string; icon: typeof Sun }[] = [
   { value: 'system', label: 'System', icon: Monitor },
 ];
 
+function GroupedModelOptions({
+  localModels,
+  cloudModels,
+  defaultLabel = 'Active server default',
+}: {
+  localModels: string[];
+  cloudModels: string[];
+  defaultLabel?: string;
+}) {
+  return (
+    <>
+      <option value="">{defaultLabel}</option>
+      {localModels.length > 0 && (
+        <optgroup label="Local (llama.cpp)">
+          {localModels.map((m) => (
+            <option key={`local:${m}`} value={m}>
+              {m}
+            </option>
+          ))}
+        </optgroup>
+      )}
+      {cloudModels.length > 0 && (
+        <optgroup label="Cloud API">
+          {cloudModels.map((m) => (
+            <option key={`cloud:${m}`} value={m}>
+              {m}
+            </option>
+          ))}
+        </optgroup>
+      )}
+    </>
+  );
+}
+
 export function SettingsPage() {
   const settings = useAppStore((s) => s.settings);
   const timeZones = useMemo(listTimeZones, []);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const conversations = useAppStore((s) => s.conversations);
   const serverInfo = useAppStore((s) => s.serverInfo);
+  const discoveredModels = useAppStore((s) => s.models);
 
   const [healthy, setHealthy] = useState<boolean | null>(null);
   const [speechBackendAvailable, setSpeechBackendAvailable] = useState<boolean | null>(null);
@@ -453,6 +491,22 @@ export function SettingsPage() {
     }
   };
 
+  const handleDefaultModelChange = async (model: string) => {
+    updateSettings({ defaultModel: model });
+    showSaved();
+    if (!model) return;
+    const match = (discoveredModels || []).find((m) => m.id === model);
+    const provider = inferModelProvider(model, match?.owned_by);
+    try {
+      await selectAssistantModel(provider, model);
+      useAppStore.getState().setSelectedModel(model);
+      const info = await fetchServerInfo().catch(() => null);
+      if (info) useAppStore.getState().setServerInfo(info);
+    } catch {
+      // Keep saved preference in UI even if backend engine switch fails transiently
+    }
+  };
+
   const patchMemory = async (patch: Partial<MemoryConfig>) => {
     if (!memCfg) return;
     setMemCfg({ ...memCfg, ...patch });
@@ -512,10 +566,23 @@ export function SettingsPage() {
     showSaved();
   };
 
-  const selectableTelegramModels = useMemo(() => {
-    const local = localInfo?.models || [];
-    return [...local, ...allCloudModels];
-  }, [localInfo, allCloudModels]);
+  const { localSelectableModels, cloudSelectableModels } = useMemo(() => {
+    const localSet = new Set<string>(localInfo?.models || []);
+    const cloudSet = new Set<string>(allCloudModels);
+    for (const m of discoveredModels || []) {
+      if (!m?.id || isEmbedOnlyModel(m.id)) continue;
+      if (isCloudModelId(m.id, m.owned_by)) {
+        if (!localSet.has(m.id)) cloudSet.add(m.id);
+      } else {
+        localSet.add(m.id);
+        cloudSet.delete(m.id);
+      }
+    }
+    return {
+      localSelectableModels: Array.from(localSet),
+      cloudSelectableModels: Array.from(cloudSet),
+    };
+  }, [localInfo, allCloudModels, discoveredModels]);
 
   return (
     <div className="flex-1 overflow-y-auto px-6 py-10">
@@ -713,7 +780,7 @@ export function SettingsPage() {
             </SettingRow>
             <SettingRow
               label="Pinned default model for Telegram"
-              description="Default model for new Telegram conversations"
+              description="Default model for new Telegram conversations (Local & Cloud)"
             >
               <select
                 aria-label="Pinned default model for Telegram"
@@ -726,10 +793,10 @@ export function SettingsPage() {
                   border: '1px solid var(--color-border)',
                 }}
               >
-                <option value="">Active server default</option>
-                {selectableTelegramModels.map((m) => (
-                  <option key={m} value={m}>{m}</option>
-                ))}
+                <GroupedModelOptions
+                  localModels={localSelectableModels}
+                  cloudModels={cloudSelectableModels}
+                />
               </select>
             </SettingRow>
           </Section>
@@ -911,6 +978,27 @@ export function SettingsPage() {
 
           {/* Model defaults */}
           <Section title="Model Defaults">
+            <SettingRow
+              label="Default model"
+              description="Preferred model for Web UI and unpinned Telegram chats (Local & Cloud)"
+            >
+              <select
+                aria-label="Default model"
+                value={settings.defaultModel}
+                onChange={(e) => { void handleDefaultModelChange(e.target.value); }}
+                className="text-sm px-3 py-1.5 rounded-lg outline-none cursor-pointer max-w-[16rem]"
+                style={{
+                  background: 'var(--color-bg-secondary)',
+                  color: 'var(--color-text)',
+                  border: '1px solid var(--color-border)',
+                }}
+              >
+                <GroupedModelOptions
+                  localModels={localSelectableModels}
+                  cloudModels={cloudSelectableModels}
+                />
+              </select>
+            </SettingRow>
             <SettingRow label="Temperature" description={`${settings.temperature}`}>
               <input
                 type="range"

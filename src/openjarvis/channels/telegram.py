@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
 import re
 import sys
 import textwrap
 import threading
+import time
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 if sys.platform != "win32":
     import fcntl
@@ -27,20 +30,251 @@ from openjarvis.core.registry import ChannelRegistry
 
 logger = logging.getLogger(__name__)
 
+_CODE_SPAN_RE = re.compile(r"```(?:[A-Za-z0-9_+-]+)?\n?([\s\S]*?)```|`([^`\n]+)`")
+_THINK_CLOSED_RE = re.compile(r"<think>([\s\S]*?)</think>\s*", re.IGNORECASE)
+_THINK_OPEN_RE = re.compile(r"<think>([\s\S]*)$", re.IGNORECASE)
+_ORPHAN_CLOSE_RE = re.compile(r"^([\s\S]*?)</think>\s*", re.IGNORECASE)
+
+
+def split_think_blocks(text: str, extra_reasoning: str = "") -> Tuple[str, str, bool]:
+    """Split ``<think>...</think>`` (closed or unclosed) into reasoning + answer.
+
+    Returns ``(reasoning, content, is_thinking)`` without duplicating reasoning
+    passed via ``extra_reasoning``.
+    """
+    extracted: List[str] = []
+    is_thinking = False
+    remaining = str(text or "")
+
+    orphan = _ORPHAN_CLOSE_RE.match(remaining)
+    if orphan and "<think>" not in orphan.group(1).lower():
+        inner = orphan.group(1).strip()
+        if inner:
+            extracted.append(inner)
+        remaining = remaining[orphan.end() :]
+
+    def _collect(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        if inner:
+            extracted.append(inner)
+        return ""
+
+    remaining = _THINK_CLOSED_RE.sub(_collect, remaining)
+
+    open_match = _THINK_OPEN_RE.search(remaining)
+    if open_match:
+        inner = open_match.group(1).strip()
+        if inner:
+            extracted.append(inner)
+        is_thinking = True
+        remaining = remaining[: open_match.start()]
+
+    inline_reasoning = "\n\n".join(extracted).strip()
+    extra = str(extra_reasoning or "").strip()
+    if extra and inline_reasoning:
+        if inline_reasoning in extra:
+            reasoning = extra
+        elif extra in inline_reasoning:
+            reasoning = inline_reasoning
+        else:
+            reasoning = f"{extra}\n\n{inline_reasoning}"
+    else:
+        reasoning = extra or inline_reasoning
+
+    return reasoning, remaining.strip(), is_thinking
+
+
+def format_persisted_reply(
+    reasoning: str, content: str, *, allow_empty: bool = False
+) -> str:
+    """Format reasoning + answer with ``<think>`` preserved for DB and Web UI."""
+    r_clean = str(reasoning or "").strip()
+    c_clean = str(content or "").strip()
+    if r_clean and c_clean:
+        return f"<think>{r_clean}</think>\n\n{c_clean}"
+    if r_clean:
+        return f"<think>{r_clean}</think>"
+    if c_clean:
+        return c_clean
+    return "" if allow_empty else "No response generated."
+
+
+def _format_inline_markdown_html(segment: str) -> str:
+    escaped = html.escape(segment, quote=False)
+    escaped = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"<b>\1</b>", escaped)
+    escaped = re.sub(r"\*\*([^\n*]+(?:\*[^\n*]+)*)\*\*", r"<b>\1</b>", escaped)
+    return escaped
+
+
+def _markdown_to_telegram_html(text: str) -> str:
+    """Convert plain text + lightweight Markdown to safe Telegram HTML."""
+    if not text:
+        return ""
+    parts: List[str] = []
+    pos = 0
+    for match in _CODE_SPAN_RE.finditer(text):
+        if match.start() > pos:
+            parts.append(_format_inline_markdown_html(text[pos : match.start()]))
+        if match.group(1) is not None:
+            code = match.group(1).strip("\n")
+            parts.append(f"<pre><code>{html.escape(code, quote=False)}</code></pre>")
+        else:
+            parts.append(f"<code>{html.escape(match.group(2), quote=False)}</code>")
+        pos = match.end()
+    if pos < len(text):
+        parts.append(_format_inline_markdown_html(text[pos:]))
+    return "".join(parts)
+
+
+def format_telegram_message(
+    raw_text: str,
+    *,
+    extra_reasoning: str = "",
+    streaming: bool = False,
+    max_html_len: int = 3900,
+    trim: bool = True,
+) -> Tuple[str, Optional[str], str]:
+    """Render reply as Telegram HTML with an expandable ``<blockquote expandable>``.
+
+    Returns ``(formatted_text, parse_mode, plain_fallback)``.
+    """
+    reasoning, answer, is_thinking = split_think_blocks(raw_text, extra_reasoning)
+
+    def _build_pair(r_part: str, a_part: str) -> Tuple[str, str]:
+        chunks_html: List[str] = []
+        chunks_plain: List[str] = []
+        if r_part:
+            label = (
+                "💭 <b>Thinking...</b>"
+                if (streaming and is_thinking)
+                else "💭 <b>Thought process</b>"
+            )
+            chunks_html.append(
+                f"<blockquote expandable>{label}\n"
+                f"{html.escape(r_part, quote=False)}</blockquote>"
+            )
+            chunks_plain.append(f"[Thought process]\n{r_part}")
+        if a_part:
+            chunks_html.append(_markdown_to_telegram_html(a_part))
+            chunks_plain.append(a_part)
+        elif streaming and r_part:
+            chunks_html.append("⏳ <i>Generating response...</i>")
+        return "\n\n".join(chunks_html), "\n\n".join(chunks_plain)
+
+    html_out, plain_out = _build_pair(reasoning, answer)
+    if trim and len(html_out) > max_html_len:
+        r_trim = reasoning
+        a_trim = answer
+        if len(r_trim) > 1400 and a_trim:
+            r_trim = "… " + r_trim[-1200:]
+        elif len(r_trim) > 2600:
+            r_trim = "… " + r_trim[-2400:]
+
+        budget = max(400, max_html_len - len(r_trim) - 400)
+        if len(a_trim) > budget:
+            a_trim = ("… " + a_trim[-budget:]) if streaming else a_trim[:budget] + "…"
+        html_out, plain_out = _build_pair(r_trim, a_trim)
+        if len(html_out) > max_html_len:
+            r_short = (r_trim[:600] + "…") if len(r_trim) > 600 else r_trim
+            budget2 = max(300, max_html_len - len(r_short) - 350)
+            a_short = (
+                ("… " + a_trim[-budget2:])
+                if streaming and len(a_trim) > budget2
+                else a_trim[:budget2]
+            )
+            html_out, plain_out = _build_pair(r_short, a_short)
+
+    if not html_out:
+        empty_msg = "⏳ Generating..." if streaming else "No response generated."
+        fallback = plain_out or empty_msg
+        return fallback, None, fallback
+    return html_out, "HTML", plain_out or html.unescape(html_out)
+
+
+def split_telegram_final_messages(
+    raw_text: str,
+    *,
+    extra_reasoning: str = "",
+    max_len: int = 4096,
+) -> List[Tuple[str, Optional[str], str]]:
+    """Build final Telegram message(s), keeping ``<blockquote expandable>`` intact."""
+    reasoning, answer, _ = split_think_blocks(raw_text, extra_reasoning)
+    full_html, parse_mode, full_plain = format_telegram_message(
+        raw_text,
+        extra_reasoning=extra_reasoning,
+        streaming=False,
+        max_html_len=max_len,
+        trim=False,
+    )
+    if len(full_html) <= max_len:
+        return [(full_html, parse_mode, full_plain)]
+
+    messages: List[Tuple[str, Optional[str], str]] = []
+    if reasoning:
+        r_html, r_mode, r_plain = format_telegram_message(
+            f"<think>{reasoning}</think>",
+            streaming=False,
+            max_html_len=max_len,
+            trim=True,
+        )
+        messages.append((r_html, r_mode, r_plain))
+
+    if answer:
+        wrapped = textwrap.wrap(
+            answer,
+            width=max_len - 128,
+            break_long_words=True,
+            replace_whitespace=False,
+        )
+        for chunk in wrapped:
+            chunk_html = _markdown_to_telegram_html(chunk)
+            if len(chunk_html) <= max_len:
+                messages.append((chunk_html, "HTML", chunk))
+            else:
+                messages.append((chunk, None, chunk))
+
+    if messages:
+        return messages
+    trimmed_html, trimmed_mode, trimmed_plain = format_telegram_message(
+        raw_text,
+        extra_reasoning=extra_reasoning,
+        streaming=False,
+        max_html_len=max_len,
+        trim=True,
+    )
+    return [(trimmed_html, trimmed_mode, trimmed_plain)]
+
+
+def normalize_bot_token(raw: Any) -> str:
+    """Trim whitespace, quotes, and accidental leading ``bot`` prefix."""
+    tok = str(raw or "").strip()
+    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+        tok = tok[1:-1].strip()
+    m = re.fullmatch(r"bot(\d+:[A-Za-z0-9_-]+)", tok)
+    if m:
+        tok = m.group(1)
+    return tok
+
 
 def parse_allowed_chat_ids(raw: Any) -> List[str]:
     """Parse and validate non-empty numeric Telegram chat IDs as stripped strings."""
     if isinstance(raw, (list, tuple, set)):
         parts = [str(item).strip() for item in raw if str(item).strip()]
     else:
-        parts = [p.strip() for p in str(raw or "").split(",") if p.strip()]
+        parts = [p.strip() for p in re.split(r"[\s,;]+", str(raw or "")) if p.strip()]
     if not parts:
         raise ValueError(
-            "allowed_chat_ids is required and must contain at least one numeric "
-            "Telegram chat ID"
+            "Allowed Chat IDs is required. Send /start to @userinfobot on Telegram "
+            "to get your numeric Chat ID (e.g. 123456789)."
         )
     invalid = [p for p in parts if not re.fullmatch(r"-?\d+", p)]
     if invalid:
+        at_handles = [p for p in invalid if p.startswith("@")]
+        if at_handles:
+            raise ValueError(
+                "Allowed Chat IDs must be numeric Telegram IDs from @userinfobot "
+                f"(not @usernames): {', '.join(at_handles)}"
+            )
         raise ValueError(
             f"allowed_chat_ids must be numeric chat IDs; invalid: {', '.join(invalid)}"
         )
@@ -57,9 +291,9 @@ def mask_bot_token(token: str) -> str:
 
 def validate_bot_token(bot_token: str) -> Dict[str, Any]:
     """Verify a Telegram bot token via Bot API getMe; raises ValueError on failure."""
-    tok = (bot_token or "").strip()
+    tok = normalize_bot_token(bot_token)
     if not tok:
-        raise ValueError("bot_token is required")
+        raise ValueError("Bot Token is required (copy it from @BotFather).")
     import httpx
 
     url = f"https://api.telegram.org/bot{tok}/getMe"
@@ -68,9 +302,21 @@ def validate_bot_token(bot_token: str) -> Dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         raise ValueError(f"Could not reach Telegram API: {exc}") from exc
     if resp.status_code != 200:
-        raise ValueError(
-            f"Telegram getMe failed (HTTP {resp.status_code}): {resp.text[:200]}"
-        )
+        detail = ""
+        try:
+            err_json = resp.json()
+            if isinstance(err_json, dict) and err_json.get("description"):
+                detail = str(err_json["description"])
+        except Exception:  # noqa: BLE001
+            detail = ""
+        hint = detail or resp.text[:200]
+        if resp.status_code in (401, 404):
+            raise ValueError(
+                f"Invalid Telegram Bot Token "
+                f"(Telegram getMe HTTP {resp.status_code}: {hint}). "
+                "Check the token from @BotFather (format: 123456789:AAH...)."
+            )
+        raise ValueError(f"Telegram getMe failed (HTTP {resp.status_code}): {hint}")
     try:
         data = resp.json()
     except Exception as exc:  # noqa: BLE001
@@ -233,14 +479,16 @@ class TelegramChannel(BaseChannel):
                 self._status = ChannelStatus.ERROR
                 logger.exception("Failed to start Telegram listener")
 
-    def disconnect(self) -> None:
+    def disconnect(self, *, timeout: float = 15.0) -> None:
         """Stop the listener thread.
 
         The listener owns every async startup/shutdown phase. ``disconnect``
         only publishes a stop request onto that owned loop, which is observed
         between initialize, polling startup, and application startup as well
         as during steady-state polling. Status is only reported DISCONNECTED
-        once the thread has actually terminated.
+        once the thread has actually terminated. Default timeout (15s) exceeds
+        python-telegram-bot's 10s ``getUpdates`` long-poll window so
+        ``updater.stop()`` finishes and releases ``telegram.lock`` cleanly.
         """
         with self._lifecycle_lock:
             self._stop_event.set()
@@ -255,7 +503,7 @@ class TelegramChannel(BaseChannel):
                     logger.debug("Telegram poll loop's event loop already closed")
 
             if self._listener_thread is not None:
-                self._listener_thread.join(timeout=5.0)
+                self._listener_thread.join(timeout=timeout)
                 if self._listener_thread.is_alive():
                     logger.warning(
                         "Telegram listener thread did not stop within timeout;"
@@ -268,8 +516,164 @@ class TelegramChannel(BaseChannel):
             self._status = ChannelStatus.DISCONNECTED
 
     def send_chunked_sync(self, chat_id: str, text: str) -> bool:
-        """Send text to *chat_id* with 4096-char chunking and plain-text fallback."""
-        return self.send(str(chat_id).strip(), text)
+        """Send text to *chat_id* with think-blockquote HTML and chunking."""
+        cleaned = str(text or "")
+        if (
+            self._token
+            and chat_id
+            and ("<think>" in cleaned.lower() or "</think>" in cleaned.lower())
+        ):
+            segments = split_telegram_final_messages(cleaned)
+            ok_all = True
+            for seg_text, seg_mode, seg_plain in segments:
+                if (
+                    self.send_with_id(
+                        str(chat_id).strip(),
+                        seg_text,
+                        parse_mode=seg_mode,
+                        plain_fallback=seg_plain,
+                        publish=False,
+                    )
+                    is None
+                ):
+                    ok_all = False
+            if ok_all:
+                self._publish_sent(str(chat_id).strip(), cleaned, "")
+            return ok_all
+        return self.send(str(chat_id).strip(), cleaned)
+
+    def send_with_id(
+        self,
+        channel: str,
+        content: str,
+        *,
+        parse_mode: Optional[str] = None,
+        plain_fallback: Optional[str] = None,
+        publish: bool = True,
+    ) -> Optional[int]:
+        """Send a single Telegram message and return its Bot API ``message_id``."""
+        if not self._token or not content:
+            return None
+        try:
+            import httpx
+
+            chat_id = str(channel).strip()
+            url = f"https://api.telegram.org/bot{self._token}/sendMessage"
+            payload: Dict[str, Any] = {"chat_id": chat_id, "text": content}
+            effective_mode = (
+                parse_mode if parse_mode is not None else (self._parse_mode or None)
+            )
+            if effective_mode:
+                payload["parse_mode"] = effective_mode
+            resp = httpx.post(url, json=payload, timeout=10.0)
+            if (
+                resp.status_code >= 300
+                and effective_mode
+                and "can't parse entities" in resp.text.lower()
+            ):
+                logger.warning(
+                    "Telegram rejected %s formatting, retrying plain text: %s",
+                    effective_mode,
+                    resp.text,
+                )
+                resp = httpx.post(
+                    url,
+                    json={"chat_id": chat_id, "text": plain_fallback or content},
+                    timeout=10.0,
+                )
+            if resp.status_code >= 300:
+                logger.warning(
+                    "Telegram sendMessage returned %d: %s",
+                    resp.status_code,
+                    resp.text,
+                )
+                return None
+            data = resp.json()
+            msg_id = (data.get("result") or {}).get("message_id")
+            if publish:
+                self._publish_sent(chat_id, plain_fallback or content, "")
+            return int(msg_id) if msg_id is not None else None
+        except Exception:
+            logger.debug("Telegram send_with_id failed", exc_info=True)
+            return None
+
+    def edit_message_text(
+        self,
+        channel: str,
+        message_id: int,
+        content: str,
+        *,
+        parse_mode: Optional[str] = None,
+        plain_fallback: Optional[str] = None,
+    ) -> Tuple[bool, float]:
+        """Edit an existing Telegram message in place.
+
+        Returns ``(succeeded, retry_after_seconds)``.
+        """
+        if not self._token or not message_id or not content:
+            return False, 0.0
+        try:
+            import httpx
+
+            chat_id = str(channel).strip()
+            url = f"https://api.telegram.org/bot{self._token}/editMessageText"
+            payload: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "message_id": int(message_id),
+                "text": content,
+            }
+            if parse_mode:
+                payload["parse_mode"] = parse_mode
+            resp = httpx.post(url, json=payload, timeout=10.0)
+            if resp.status_code == 429:
+                retry_after = 2.0
+                try:
+                    retry_after = float(
+                        (resp.json().get("parameters") or {}).get("retry_after", 2.0)
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                return False, max(0.5, retry_after)
+            if resp.status_code >= 300:
+                body_lower = resp.text.lower()
+                if "message is not modified" in body_lower:
+                    return True, 0.0
+                if parse_mode and "can't parse entities" in body_lower:
+                    plain_resp = httpx.post(
+                        url,
+                        json={
+                            "chat_id": chat_id,
+                            "message_id": int(message_id),
+                            "text": plain_fallback or content,
+                        },
+                        timeout=10.0,
+                    )
+                    plain_ok = plain_resp.status_code < 300
+                    not_modified = "message is not modified" in plain_resp.text.lower()
+                    if plain_ok or not_modified:
+                        return True, 0.0
+                return False, 0.0
+            return True, 0.0
+        except Exception:
+            logger.debug("Telegram edit_message_text failed", exc_info=True)
+            return False, 0.0
+
+    def send_chat_action(self, chat_id: str, action: str = "typing") -> bool:
+        """Send a transient Telegram chat action (e.g. ``typing``)."""
+        if not self._token or not chat_id:
+            return False
+        try:
+            import httpx
+
+            url = f"https://api.telegram.org/bot{self._token}/sendChatAction"
+            resp = httpx.post(
+                url,
+                json={"chat_id": str(chat_id).strip(), "action": action},
+                timeout=5.0,
+            )
+            return resp.status_code < 300
+        except Exception:
+            return False
 
     # -- send / receive --------------------------------------------------------
 
@@ -503,7 +907,10 @@ class TelegramChannel(BaseChannel):
                 self._async_stop_event = async_stop_event
                 self._loop = loop
 
-            app = ApplicationBuilder().token(self._token).build()
+            builder = ApplicationBuilder().token(self._token)
+            if callable(getattr(type(builder), "concurrent_updates", None)):
+                builder = builder.concurrent_updates(True)
+            app = builder.build()
             with self._runtime_lock:
                 self._app = app
 
@@ -533,7 +940,7 @@ class TelegramChannel(BaseChannel):
                         return
                 for handler in self._handlers:
                     try:
-                        handler(cm)
+                        await asyncio.to_thread(handler, cm)
                     except Exception:
                         logger.exception("Telegram handler error")
                 if self._bus is not None:
@@ -584,6 +991,8 @@ class TelegramUnifiedBridge:
     def __init__(self, app: Any, channel: TelegramChannel) -> None:
         self._app = app
         self._channel = channel
+        self._active_tasks: Dict[str, asyncio.Task[Any]] = {}
+        self._stop_requested_tasks: set[int] = set()
 
     def _default_model(self) -> str:
         try:
@@ -607,6 +1016,32 @@ class TelegramUnifiedBridge:
         except Exception:  # noqa: BLE001
             return []
 
+    @staticmethod
+    def _clean_reply_text(result: Any) -> str:
+        """Extract reply preserving ``<think>`` tags for UI/Telegram dropdowns."""
+        if isinstance(result, dict):
+            raw = result.get("content", "")
+            extra_reasoning = (
+                result.get("reasoning") or result.get("reasoning_content") or ""
+            )
+        else:
+            raw = getattr(result, "content", str(result))
+            extra_reasoning = (
+                getattr(result, "reasoning", None)
+                or getattr(result, "reasoning_content", None)
+                or ""
+            )
+        reasoning, answer, _ = split_think_blocks(
+            str(raw or ""), str(extra_reasoning or "")
+        )
+        return format_persisted_reply(reasoning, answer)
+
+    async def _typing_heartbeat(self, chat_id: str) -> None:
+        """Keep Telegram's typing indicator alive during long local/cloud turns."""
+        while True:
+            await asyncio.sleep(4.0)
+            await asyncio.to_thread(self._channel.send_chat_action, chat_id, "typing")
+
     def handle_incoming_sync(self, cm: ChannelMessage) -> None:
         """Callback registered on TelegramChannel.on_message() (poller thread)."""
         hub = getattr(self._app.state, "event_hub", None)
@@ -614,7 +1049,7 @@ class TelegramUnifiedBridge:
         if loop is not None and not loop.is_closed():
             fut = asyncio.run_coroutine_threadsafe(self.handle_incoming_async(cm), loop)
             try:
-                fut.result(timeout=180.0)
+                fut.result(timeout=630.0)
             except Exception:  # noqa: BLE001
                 logger.exception("Telegram unified message handler failed")
         else:
@@ -635,9 +1070,30 @@ class TelegramUnifiedBridge:
             self._app.state.conversation_store = store
 
         hub = getattr(self._app.state, "event_hub", None)
+        cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
 
         # -- Slash commands -------------------------------------------------
-        if text.startswith("/new"):
+        if cmd in ("/stop", "/cancel"):
+            active_task = self._active_tasks.get(chat_id)
+            if active_task is not None and not active_task.done():
+                self._stop_requested_tasks.add(id(active_task))
+                active_task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(active_task), timeout=5.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                    pass
+                reply = "Stopped active generation."
+            else:
+                reply = "No active task is currently running."
+            await asyncio.to_thread(self._channel.send_chunked_sync, chat_id, reply)
+            return reply
+
+        if cmd == "/new":
+            active_task = self._active_tasks.get(chat_id)
+            if active_task is not None and not active_task.done():
+                self._stop_requested_tasks.add(id(active_task))
+                active_task.cancel()
+                await asyncio.gather(active_task, return_exceptions=True)
             new_conv = store.archive_telegram_thread(
                 chat_id, default_model_id=self._default_model()
             )
@@ -658,8 +1114,8 @@ class TelegramUnifiedBridge:
         )
         conv_id = conv["id"]
 
-        if text.startswith("/model"):
-            arg = text[len("/model") :].strip()
+        if cmd == "/model":
+            arg = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
             models = self._list_available_models()
             if not arg:
                 current = conv.get("model_id") or self._default_model() or "(default)"
@@ -685,7 +1141,7 @@ class TelegramUnifiedBridge:
             await asyncio.to_thread(self._channel.send_chunked_sync, chat_id, reply)
             return reply
 
-        if text.startswith("/extract"):
+        if cmd == "/extract":
             from openjarvis.server.conversation_routes import (
                 run_fact_extraction_for_conversation,
             )
@@ -700,6 +1156,21 @@ class TelegramUnifiedBridge:
                 reply = f"Fact extraction failed: {exc}"
             await asyncio.to_thread(self._channel.send_chunked_sync, chat_id, reply)
             return reply
+
+        # Cancel any still-running generation for this chat before starting a new one
+        current_task = asyncio.current_task()
+        prev_task = self._active_tasks.get(chat_id)
+        if (
+            prev_task is not None
+            and not prev_task.done()
+            and prev_task is not current_task
+        ):
+            self._stop_requested_tasks.add(id(prev_task))
+            prev_task.cancel()
+            await asyncio.gather(prev_task, return_exceptions=True)
+
+        if current_task is not None:
+            self._active_tasks[chat_id] = current_task
 
         # -- Unified chat + retrieval pipeline ------------------------------
         user_msg = store.add_message(
@@ -717,79 +1188,272 @@ class TelegramUnifiedBridge:
                 }
             )
 
-        # Stage 1+2 Retrieval strictly BEFORE engine.generate() (outside energy bracket)
+        # Stage 1+2 Retrieval strictly BEFORE model inference (outside energy bracket)
         provenance = None
         system_context = ""
-        if conv.get("memory_enabled", True):
-            retriever = getattr(self._app.state, "unified_retriever", None)
-            if retriever is not None:
-                try:
-                    bundle = await asyncio.to_thread(
-                        retriever.retrieve, text, memory_enabled=True
-                    )
-                    system_context = bundle.system_context
-                    if bundle.provenance.get("chunk_count") or bundle.provenance.get(
-                        "fact_count"
-                    ):
-                        provenance = bundle.provenance
-                except Exception:  # noqa: BLE001
-                    logger.debug("Telegram retrieval failed", exc_info=True)
-
-        # Build message history
-        from openjarvis.core.types import Message, Role
-
-        full_conv = store.get_conversation(conv_id, include_messages=True) or conv
-        history = full_conv.get("messages", [])[-20:]
-        llm_msgs: List[Message] = []
-        if system_context:
-            llm_msgs.append(Message(role=Role.SYSTEM, content=system_context))
-        for m in history:
-            role_val = Role.USER if m["role"] == "user" else Role.ASSISTANT
-            llm_msgs.append(Message(role=role_val, content=m["content"]))
-
+        reply_text = ""
+        stream_msg_id = f"tg-stream-{uuid.uuid4().hex[:12]}"
+        live_msg_id: Optional[int] = None
         chosen_model = conv.get("model_id") or self._default_model()
-        engine = getattr(self._app.state, "engine", None)
-        if engine is None:
-            reply_text = "Error: inference engine is not configured."
-        else:
-            try:
-                from openjarvis.server.assistant_routes import (
-                    ensure_model_provider_for_request,
+
+        await asyncio.to_thread(self._channel.send_chat_action, chat_id, "typing")
+        typing_task = asyncio.create_task(self._typing_heartbeat(chat_id))
+        stop_editor = asyncio.Event()
+        editor_dirty = asyncio.Event()
+        editor_task: Optional[asyncio.Task[None]] = None
+
+        reasoning_parts: List[str] = []
+        content_parts: List[str] = []
+        last_sse_ts = 0.0
+        last_tg_html = ""
+
+        send_with_id = getattr(self._channel, "send_with_id", None)
+        edit_msg = getattr(self._channel, "edit_message_text", None)
+        raw_tok = getattr(self._channel, "_token", "")
+        supports_live_tg = (
+            callable(send_with_id)
+            and callable(edit_msg)
+            and isinstance(raw_tok, str)
+            and bool(raw_tok)
+        )
+
+        def _publish_sse_delta(
+            *, force: bool = False, status: str = "streaming"
+        ) -> None:
+            nonlocal last_sse_ts
+            if hub is None:
+                return
+            now = time.monotonic()
+            if not force and (now - last_sse_ts) < 0.15:
+                return
+            last_sse_ts = now
+            reasoning, answer, _ = split_think_blocks(
+                "".join(content_parts), "".join(reasoning_parts)
+            )
+            persisted = format_persisted_reply(reasoning, answer, allow_empty=True)
+            hub.publish_threadsafe(
+                {
+                    "type": "message_streaming",
+                    "conversation_id": conv_id,
+                    "message_id": stream_msg_id,
+                    "content": persisted,
+                    "reasoning": reasoning,
+                    "model_id": chosen_model,
+                    "status": status,
+                    "conversation": store.get_conversation(
+                        conv_id, include_messages=False
+                    ),
+                }
+            )
+
+        async def _tg_live_editor() -> None:
+            nonlocal live_msg_id, last_tg_html
+            while not stop_editor.is_set():
+                wait_dirty = asyncio.create_task(editor_dirty.wait())
+                wait_stop = asyncio.create_task(stop_editor.wait())
+                _done, pending = await asyncio.wait(
+                    {wait_dirty, wait_stop},
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                if stop_editor.is_set():
+                    break
+                editor_dirty.clear()
 
-                await asyncio.to_thread(
-                    ensure_model_provider_for_request, self._app, chosen_model
+                raw_text = "".join(content_parts)
+                extra_r = "".join(reasoning_parts)
+                html_text, parse_mode, plain_text = format_telegram_message(
+                    raw_text, extra_reasoning=extra_r, streaming=True
                 )
-            except Exception:  # noqa: BLE001
-                pass
+                if not html_text.strip() or html_text == last_tg_html:
+                    continue
 
-            gate = None
-            try:
-                from openjarvis.engine.llamacpp_launcher import get_llamacpp_launcher
-                from openjarvis.server.routes import _is_local_llama_request
-
-                if _is_local_llama_request(engine, chosen_model):
-                    gate = get_llamacpp_launcher().stream_gate
-            except Exception:  # noqa: BLE001
-                gate = None
-
-            try:
-                if gate is not None:
-                    async with gate.chat_stream():
-                        result = await asyncio.to_thread(
-                            engine.generate, llm_msgs, model=chosen_model
-                        )
-                else:
-                    result = await asyncio.to_thread(
-                        engine.generate, llm_msgs, model=chosen_model
+                retry_delay = 1.0
+                if live_msg_id is None:
+                    msg_id = await asyncio.to_thread(
+                        send_with_id,
+                        chat_id,
+                        html_text,
+                        parse_mode=parse_mode,
+                        plain_fallback=plain_text,
+                        publish=False,
                     )
-                reply_text = (
-                    result.get("content", "")
-                    if isinstance(result, dict)
-                    else getattr(result, "content", str(result))
-                ) or "No response generated."
-            except Exception as exc:  # noqa: BLE001
-                reply_text = f"Error generating response: {exc}"
+                    if msg_id is not None:
+                        live_msg_id = msg_id
+                        last_tg_html = html_text
+                else:
+                    ok, retry_after = await asyncio.to_thread(
+                        edit_msg,
+                        chat_id,
+                        live_msg_id,
+                        html_text,
+                        parse_mode=parse_mode,
+                        plain_fallback=plain_text,
+                    )
+                    if ok:
+                        last_tg_html = html_text
+                    if retry_after > 0:
+                        retry_delay = max(retry_delay, retry_after)
+
+                try:
+                    await asyncio.wait_for(stop_editor.wait(), timeout=retry_delay)
+                except asyncio.TimeoutError:
+                    pass
+
+        try:
+            if conv.get("memory_enabled", True):
+                retriever = getattr(self._app.state, "unified_retriever", None)
+                if retriever is not None:
+                    try:
+                        bundle = await asyncio.to_thread(
+                            retriever.retrieve, text, memory_enabled=True
+                        )
+                        system_context = bundle.system_context
+                        if bundle.provenance.get(
+                            "chunk_count"
+                        ) or bundle.provenance.get("fact_count"):
+                            provenance = bundle.provenance
+                    except Exception:  # noqa: BLE001
+                        logger.debug("Telegram retrieval failed", exc_info=True)
+
+            # Build message history (omit old assistant <think> traces to save context)
+            from openjarvis.core.types import Message, Role
+
+            full_conv = store.get_conversation(conv_id, include_messages=True) or conv
+            history = full_conv.get("messages", [])[-20:]
+            llm_msgs: List[Message] = []
+            if system_context:
+                llm_msgs.append(Message(role=Role.SYSTEM, content=system_context))
+            for m in history:
+                role_val = Role.USER if m["role"] == "user" else Role.ASSISTANT
+                msg_content = str(m.get("content", "") or "")
+                if role_val == Role.ASSISTANT:
+                    _r, clean_hist, _ = split_think_blocks(msg_content)
+                    msg_content = clean_hist or msg_content
+                llm_msgs.append(Message(role=role_val, content=msg_content))
+
+            engine = getattr(self._app.state, "engine", None)
+            if engine is None:
+                reply_text = "Error: inference engine is not configured."
+            else:
+                try:
+                    from openjarvis.server.assistant_routes import (
+                        ensure_model_provider_for_request,
+                    )
+
+                    await asyncio.to_thread(
+                        ensure_model_provider_for_request, self._app, chosen_model
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+                gate = None
+                try:
+                    from openjarvis.engine.llamacpp_launcher import (
+                        get_llamacpp_launcher,
+                    )
+                    from openjarvis.server.routes import _is_local_llama_request
+
+                    if _is_local_llama_request(engine, chosen_model):
+                        gate = get_llamacpp_launcher().stream_gate
+                except Exception:  # noqa: BLE001
+                    gate = None
+
+                if supports_live_tg:
+                    editor_task = asyncio.create_task(_tg_live_editor())
+
+                async def _consume_stream() -> None:
+                    has_explicit_stream = any(
+                        "stream_full" in cls.__dict__ for cls in type(engine).__mro__
+                    ) or "stream_full" in getattr(engine, "__dict__", {})
+                    stream_full_fn = (
+                        getattr(engine, "stream_full", None)
+                        if has_explicit_stream
+                        else None
+                    )
+                    if callable(stream_full_fn):
+                        try:
+                            async for chunk in stream_full_fn(
+                                llm_msgs,
+                                model=chosen_model,
+                                max_tokens=4096,
+                            ):
+                                r_delta = getattr(chunk, "reasoning", None)
+                                c_delta = getattr(chunk, "content", None)
+                                changed = False
+                                if r_delta:
+                                    reasoning_parts.append(str(r_delta))
+                                    changed = True
+                                if c_delta:
+                                    content_parts.append(str(c_delta))
+                                    changed = True
+                                if changed:
+                                    _publish_sse_delta()
+                                    editor_dirty.set()
+                            return
+                        except (AttributeError, NotImplementedError):
+                            pass
+
+                    result = await asyncio.to_thread(
+                        engine.generate,
+                        llm_msgs,
+                        model=chosen_model,
+                        max_tokens=4096,
+                    )
+                    cleaned = self._clean_reply_text(result)
+                    content_parts.clear()
+                    content_parts.append(cleaned)
+
+                async def _run_generate() -> None:
+                    if gate is not None:
+                        async with gate.chat_stream():
+                            await _consume_stream()
+                    else:
+                        await _consume_stream()
+
+                try:
+                    async with asyncio.timeout(600.0):
+                        await _run_generate()
+                    reasoning, answer, _ = split_think_blocks(
+                        "".join(content_parts), "".join(reasoning_parts)
+                    )
+                    reply_text = format_persisted_reply(reasoning, answer)
+                except asyncio.CancelledError:
+                    was_stopped = (
+                        current_task is not None
+                        and id(current_task) in self._stop_requested_tasks
+                    )
+                    if not was_stopped:
+                        raise
+                    reasoning, answer, _ = split_think_blocks(
+                        "".join(content_parts), "".join(reasoning_parts)
+                    )
+                    stopped_answer = (
+                        f"{answer}\n\n⏹️ Stopped." if answer else "⏹️ Stopped."
+                    )
+                    reply_text = format_persisted_reply(reasoning, stopped_answer)
+                except asyncio.TimeoutError:
+                    reply_text = (
+                        f"Timed out waiting for response from "
+                        f"{chosen_model or 'model'} after 600s. "
+                        "Try a faster model with /model or in Settings."
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    reply_text = f"Error generating response: {exc}"
+        finally:
+            if current_task is not None:
+                if self._active_tasks.get(chat_id) is current_task:
+                    self._active_tasks.pop(chat_id, None)
+                self._stop_requested_tasks.discard(id(current_task))
+
+            stop_editor.set()
+            typing_task.cancel()
+            cleanup: List[Any] = [typing_task]
+            if editor_task is not None:
+                cleanup.append(editor_task)
+            await asyncio.gather(*cleanup, return_exceptions=True)
 
         asst_msg = store.add_message(
             conv_id,
@@ -803,20 +1467,53 @@ class TelegramUnifiedBridge:
                 {
                     "type": "message_created",
                     "conversation_id": conv_id,
+                    "replaces_message_id": stream_msg_id,
                     "message": asst_msg,
                     "conversation": store.get_conversation(
                         conv_id, include_messages=False
                     ),
                 }
             )
-        await asyncio.to_thread(self._channel.send_chunked_sync, chat_id, reply_text)
+
+        if live_msg_id is not None and callable(edit_msg):
+            segments = split_telegram_final_messages(reply_text)
+            first_text, first_mode, first_plain = segments[0]
+            await asyncio.to_thread(
+                edit_msg,
+                chat_id,
+                live_msg_id,
+                first_text,
+                parse_mode=first_mode,
+                plain_fallback=first_plain,
+            )
+            for extra_text, extra_mode, extra_plain in segments[1:]:
+                if callable(send_with_id):
+                    await asyncio.to_thread(
+                        send_with_id,
+                        chat_id,
+                        extra_text,
+                        parse_mode=extra_mode,
+                        plain_fallback=extra_plain,
+                        publish=False,
+                    )
+            self._channel._publish_sent(chat_id, reply_text, "")
+        else:
+            await asyncio.to_thread(
+                self._channel.send_chunked_sync, chat_id, reply_text
+            )
+
         return reply_text
 
 
 __all__ = [
     "TelegramChannel",
     "TelegramUnifiedBridge",
+    "format_persisted_reply",
+    "format_telegram_message",
     "mask_bot_token",
+    "normalize_bot_token",
     "parse_allowed_chat_ids",
+    "split_telegram_final_messages",
+    "split_think_blocks",
     "validate_bot_token",
 ]

@@ -295,3 +295,29 @@ def test_qwen3_embed_query_accepts_mrl_dim(monkeypatch, tmp_path):
         vec = client.embed_query("check mrl slicing", mrl_dim=512)
     assert vec is not None
     assert vec.shape == (512,)
+
+
+def test_unified_retriever_skips_embedder_when_stores_have_no_vectors(tmp_path: Path):
+    mem = SQLiteMemory(db_path=tmp_path / "mem.db")
+    kstore = KnowledgeStore(db_path=tmp_path / "knowledge.db")
+    fstore = LocalFactStore(path=tmp_path / "facts.jsonl")
+
+    calls = {"embed": 0}
+
+    class _TrackingEmbedder:
+        def embed_query(self, _query: str, *, mrl_dim: int = 512):
+            calls["embed"] += 1
+            return [0.1] * mrl_dim
+
+    retriever = UnifiedRetriever(
+        memory_store=mem,
+        knowledge_store=kstore,
+        fact_store=fstore,
+        embedding_client=_TrackingEmbedder(),
+    )
+    bundle = retriever.retrieve("hello", memory_enabled=True)
+    assert bundle.provenance["chunk_count"] == 0
+    assert calls["embed"] == 0
+
+    mem.close()
+    kstore.close()

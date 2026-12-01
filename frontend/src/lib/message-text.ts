@@ -1,10 +1,77 @@
 /** Text helpers shared between the message renderer and voice output. */
 
-/** Remove <think> reasoning blocks so they are neither shown nor spoken. */
+export interface SplitThinkResult {
+  reasoning: string;
+  content: string;
+  isThinking: boolean;
+}
+
+/**
+ * Split `<think>...</think>` blocks (including unclosed live streaming tags)
+ * into collapsible reasoning text and clean answer content.
+ */
+export function splitThinkTags(text: string, existingReasoning?: string): SplitThinkResult {
+  const extracted: string[] = [];
+  let isThinking = false;
+  let remaining = text;
+
+  const orphanClose = /^([\s\S]*?)<\/think>\s*/i.exec(remaining);
+  if (orphanClose && !/<think>/i.test(orphanClose[1])) {
+    const inner = orphanClose[1].trim();
+    if (inner) extracted.push(inner);
+    remaining = remaining.slice(orphanClose[0].length);
+  }
+
+  remaining = remaining.replace(/<think>([\s\S]*?)<\/think>\s*/gi, (_match, inner: string) => {
+    const trimmed = inner.trim();
+    if (trimmed) extracted.push(trimmed);
+    return '';
+  });
+
+  const openIdx = remaining.search(/<think>/i);
+  if (openIdx >= 0) {
+    const openMatch = /<think>([\s\S]*)$/i.exec(remaining.slice(openIdx));
+    if (openMatch) {
+      const trimmed = openMatch[1].trim();
+      if (trimmed) extracted.push(trimmed);
+      isThinking = true;
+    }
+    remaining = remaining.slice(0, openIdx);
+  }
+
+  const inlineReasoning = extracted.join('\n\n').trim();
+  const extra = (existingReasoning ?? '').trim();
+  let reasoning = '';
+  if (extra && inlineReasoning) {
+    reasoning = extra.includes(inlineReasoning)
+      ? extra
+      : inlineReasoning.includes(extra)
+        ? inlineReasoning
+        : `${extra}\n\n${inlineReasoning}`;
+  } else {
+    reasoning = extra || inlineReasoning;
+  }
+
+  return {
+    reasoning,
+    content: remaining.trim(),
+    isThinking,
+  };
+}
+
+/** Remove `<think>` reasoning blocks for voice output and plain-text copy. */
 export function stripThinkTags(text: string): string {
-  let cleaned = text.replace(/<think>[\s\S]*?<\/think>\s*/gi, '');
-  cleaned = cleaned.replace(/^[\s\S]*?<\/think>\s*/i, '');
-  return cleaned.trim();
+  return splitThinkTags(text).content;
+}
+
+/** Combine answer text and reasoning with `<think>` tags for server persistence. */
+export function formatPersistedContent(content: string, reasoning?: string): string {
+  const cleanReasoning = (reasoning ?? '').trim();
+  if (!cleanReasoning) return content;
+  if (/<think>[\s\S]*?<\/think>/i.test(content)) return content;
+  return content.trim()
+    ? `<think>${cleanReasoning}</think>\n\n${content}`
+    : `<think>${cleanReasoning}</think>`;
 }
 
 /**

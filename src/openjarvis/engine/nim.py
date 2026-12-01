@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import time
 from collections.abc import AsyncIterator, Sequence
 from typing import Any, Dict, List, Optional
 
@@ -113,11 +115,29 @@ class NIMEngine(InferenceEngine):
             headers["Authorization"] = f"Bearer {self._api_key}"
 
         self._timeout = timeout
+        self._cached_remote_models: Optional[List[str]] = None
+        self._cached_remote_at: float = 0.0
+        self._async_client: Optional[httpx.AsyncClient] = None
+        self._async_client_loop: Optional[asyncio.AbstractEventLoop] = None
         self._client = httpx.Client(
             base_url=self._host,
             timeout=timeout,
             headers=headers,
         )
+
+    def _get_async_client(self) -> httpx.AsyncClient:
+        """Return a pooled AsyncClient bound to the current running event loop."""
+        loop = asyncio.get_running_loop()
+        client = getattr(self, "_async_client", None)
+        client_loop = getattr(self, "_async_client_loop", None)
+        if client is None or client.is_closed or client_loop is not loop:
+            client = httpx.AsyncClient(
+                base_url=self._host,
+                timeout=httpx.Timeout(self._timeout, connect=10.0),
+            )
+            self._async_client = client
+            self._async_client_loop = loop
+        return client
 
     def _get_headers(self, model: Optional[str] = None) -> Dict[str, str]:
         """Get headers for requests, including auth if configured."""
@@ -221,30 +241,31 @@ class NIMEngine(InferenceEngine):
             payload["tool_choice"] = "auto"
         try:
             url = f"{self._api_prefix}/chat/completions"
-            async with httpx.AsyncClient(
-                base_url=self._host,
-                timeout=self._timeout,
+            client = self._get_async_client()
+            async with client.stream(
+                "POST",
+                url,
+                json=payload,
                 headers=self._get_headers(model),
-            ) as client:
-                async with client.stream("POST", url, json=payload) as resp:
-                    resp.raise_for_status()
-                    async for line in resp.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        data_str = line[len("data:") :].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(data_str)
-                        except json.JSONDecodeError:
-                            continue
-                        choices = chunk.get("choices", [])
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta", {})
-                        content = delta.get("content")
-                        if content:
-                            yield content
+            ) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[len("data:") :].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices", [])
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta", {})
+                    content = delta.get("content")
+                    if content:
+                        yield content
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise EngineConnectionError(
                 f"NIM engine not reachable at {self._host}"
@@ -280,44 +301,43 @@ class NIMEngine(InferenceEngine):
             payload["tool_choice"] = "auto"
         try:
             url = f"{self._api_prefix}/chat/completions"
-            async with httpx.AsyncClient(
-                base_url=self._host,
-                timeout=self._timeout,
+            client = self._get_async_client()
+            async with client.stream(
+                "POST",
+                url,
+                json=payload,
                 headers=self._get_headers(model),
-            ) as client:
-                async with client.stream("POST", url, json=payload) as resp:
-                    resp.raise_for_status()
-                    async for line in resp.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        data_str = line[len("data:") :].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(data_str)
-                        except json.JSONDecodeError:
-                            continue
-                        choices = chunk.get("choices") or []
-                        usage = chunk.get("usage")
-                        if not choices and not usage:
-                            continue
-                        choice = choices[0] if choices else {}
-                        delta = choice.get("delta") or {}
-                        finish = choice.get("finish_reason")
-                        content = delta.get("content")
-                        reasoning = delta.get("reasoning_content") or delta.get(
-                            "reasoning"
-                        )
-                        tool_calls = delta.get("tool_calls")
+            ) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[len("data:") :].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    usage = chunk.get("usage")
+                    if not choices and not usage:
+                        continue
+                    choice = choices[0] if choices else {}
+                    delta = choice.get("delta") or {}
+                    finish = choice.get("finish_reason")
+                    content = delta.get("content")
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                    tool_calls = delta.get("tool_calls")
 
-                        if content or reasoning or tool_calls or finish or usage:
-                            yield StreamChunk(
-                                content=content,
-                                reasoning=reasoning,
-                                tool_calls=tool_calls,
-                                finish_reason=finish,
-                                usage=usage,
-                            )
+                    if content or reasoning or tool_calls or finish or usage:
+                        yield StreamChunk(
+                            content=content,
+                            reasoning=reasoning,
+                            tool_calls=tool_calls,
+                            finish_reason=finish,
+                            usage=usage,
+                        )
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise EngineConnectionError(
                 f"NIM engine not reachable at {self._host}"
@@ -337,21 +357,35 @@ class NIMEngine(InferenceEngine):
         if self.is_cloud and configured and not has_global_key:
             # Per-model key mode: only advertise models that have an nvapi-... key.
             return configured
-        try:
-            resp = self._client.get(
-                f"{self._api_prefix}/models",
-                headers=self._get_headers(),
-            )
-            resp.raise_for_status()
-        except (
-            httpx.ConnectError,
-            httpx.TimeoutException,
-            httpx.HTTPStatusError,
-        ) as exc:
-            logger.warning("Failed to list models from NIM at %s: %s", self._host, exc)
-            return configured
-        data = resp.json()
-        remote = [m["id"] for m in data.get("data", []) if "id" in m]
+
+        cached = getattr(self, "_cached_remote_models", None)
+        cached_at = getattr(self, "_cached_remote_at", 0.0)
+        if cached is not None and (time.monotonic() - cached_at) < 300.0:
+            remote = cached
+        else:
+            try:
+                resp = self._client.get(
+                    f"{self._api_prefix}/models",
+                    headers=self._get_headers(),
+                    timeout=min(getattr(self, "_timeout", 4.0), 4.0),
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                remote = [m["id"] for m in data.get("data", []) if "id" in m]
+                self._cached_remote_models = remote
+                self._cached_remote_at = time.monotonic()
+            except (
+                httpx.ConnectError,
+                httpx.TimeoutException,
+                httpx.HTTPStatusError,
+            ) as exc:
+                logger.warning(
+                    "Failed to list models from NIM at %s: %s", self._host, exc
+                )
+                if cached is None:
+                    return configured
+                remote = cached
+
         if not configured:
             return remote
         seen = set(configured)
@@ -386,6 +420,23 @@ class NIMEngine(InferenceEngine):
 
     def close(self) -> None:
         self._client.close()
+        client = getattr(self, "_async_client", None)
+        loop = getattr(self, "_async_client_loop", None)
+        self._async_client = None
+        self._async_client_loop = None
+        if client is not None and not client.is_closed:
+            if loop is not None and loop.is_running():
+                try:
+                    loop.call_soon_threadsafe(
+                        lambda c=client: asyncio.ensure_future(c.aclose())
+                    )
+                except RuntimeError:
+                    pass
+            else:
+                try:
+                    asyncio.run(client.aclose())
+                except RuntimeError:
+                    pass
 
     def __repr__(self) -> str:
         return f"NIMEngine(host={self._host})"
