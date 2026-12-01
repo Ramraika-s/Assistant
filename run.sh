@@ -14,13 +14,15 @@ ENGINE="${ENGINE:-}"
 MODEL="${MODEL:-}"
 AGENT="${AGENT:-}"
 OPEN_BROWSER=0
+START_SEARXNG=1
 
 usage() {
   cat <<'EOF'
 Usage: ./run.sh [OPTIONS]
 
-Starts both the OpenJarvis API server and the React/Vite frontend, and connects
-them via Vite's same-origin proxy (/v1, /api, /health + WebSockets).
+Starts the local SearXNG container, OpenJarvis API server, and React/Vite frontend,
+connecting them via Vite's same-origin proxy (/v1, /api, /health + WebSockets), and
+tears down all services (including SearXNG) on Ctrl+C / termination.
 
 Options:
   --host HOST             Backend bind address (default: 127.0.0.1)
@@ -29,6 +31,7 @@ Options:
   -e, --engine ENGINE     Inference engine backend (e.g. llamacpp, ollama, nim)
   -m, --model MODEL       Default model name
   -a, --agent AGENT       Agent type (simple, orchestrator, react, openhands)
+  --no-searxng            Skip starting/stopping the local SearXNG Docker container
   --open                  Open the frontend URL in the default browser
   -h, --help              Show this help message
 EOF
@@ -42,6 +45,7 @@ while [[ $# -gt 0 ]]; do
     -e|--engine) ENGINE="${2:?Missing value for --engine}"; shift 2 ;;
     -m|--model) MODEL="${2:?Missing value for --model}"; shift 2 ;;
     -a|--agent) AGENT="${2:?Missing value for --agent}"; shift 2 ;;
+    --no-searxng) START_SEARXNG=0; shift ;;
     --open) OPEN_BROWSER=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -119,7 +123,41 @@ print(key)
 
 SERVER_PID=""
 FRONTEND_PID=""
+SEARXNG_COMPOSE_FILE="${REPO_ROOT}/docker/searxng/docker-compose.yml"
+SEARXNG_STARTED=0
+COMPOSE_CMD=()
 CLEANED_UP=0
+
+# Safely load DOCKER_HOST and SEARXNG_URL from repo .env (supports multi-line values)
+if [[ -z "${DOCKER_HOST:-}" ]]; then
+  RESOLVED_DOCKER_HOST="$(
+    $PYTHON_BIN -c '
+import os
+from openjarvis.core.env_loader import load_repo_dotenv
+load_repo_dotenv()
+print(os.environ.get("DOCKER_HOST", "").strip())
+' 2>/dev/null || true
+  )"
+  if [[ -n "$RESOLVED_DOCKER_HOST" ]]; then
+    export DOCKER_HOST="$RESOLVED_DOCKER_HOST"
+  fi
+fi
+
+SEARXNG_URL="${SEARXNG_URL:-$(
+  $PYTHON_BIN -c '
+import os
+from openjarvis.core.env_loader import load_repo_dotenv
+load_repo_dotenv()
+print(os.environ.get("SEARXNG_URL", "http://127.0.0.1:8888").strip().rstrip("/"))
+' 2>/dev/null || echo "http://127.0.0.1:8888"
+)}"
+SEARXNG_URL="${SEARXNG_URL:-http://127.0.0.1:8888}"
+
+if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+  COMPOSE_CMD=(docker compose)
+elif command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1; then
+  COMPOSE_CMD=(podman compose)
+fi
 
 terminate_tree() {
   local pid="$1"
@@ -156,8 +194,46 @@ cleanup() {
   trap - EXIT INT TERM
   terminate_tree "$FRONTEND_PID" "frontend"
   terminate_tree "$SERVER_PID" "API server"
+  if [[ "$SEARXNG_STARTED" -eq 1 && ${#COMPOSE_CMD[@]} -gt 0 ]]; then
+    echo "Stopping SearXNG container..."
+    "${COMPOSE_CMD[@]}" -f "$SEARXNG_COMPOSE_FILE" down --timeout 5 || true
+  fi
 }
 trap cleanup EXIT INT TERM
+
+# 0. Start local SearXNG container (primary free metasearch)
+if [[ "$START_SEARXNG" -eq 1 && -f "$SEARXNG_COMPOSE_FILE" ]]; then
+  if [[ ${#COMPOSE_CMD[@]} -eq 0 ]]; then
+    echo "Warning: Neither 'docker compose' nor 'podman compose' found; skipping SearXNG (OpenJarvis will fall back to ddgs)." >&2
+  else
+    echo "Starting SearXNG (${COMPOSE_CMD[*]} -f docker/searxng/docker-compose.yml up -d)..."
+    if "${COMPOSE_CMD[@]}" -f "$SEARXNG_COMPOSE_FILE" up -d; then
+      SEARXNG_STARTED=1
+      SEARXNG_READY=0
+      for _ in $(seq 1 60); do
+        if curl -fsS --max-time 2 "${SEARXNG_URL}/healthz" >/dev/null 2>&1; then
+          SEARXNG_READY=1
+          break
+        fi
+        sleep 0.5
+      done
+      if [[ "$SEARXNG_READY" -eq 1 ]]; then
+        echo "SearXNG is healthy at ${SEARXNG_URL}/healthz"
+        SEARXNG_JSON_PREVIEW="$(curl -fsS --max-time 6 "${SEARXNG_URL}/search?q=python&format=json" 2>/dev/null | head -c 300 || true)"
+        if [[ "$SEARXNG_JSON_PREVIEW" == *'"results"'* ]]; then
+          echo "SearXNG JSON search verified (${SEARXNG_URL}/search?q=python&format=json)"
+        else
+          echo "Warning: SearXNG JSON smoke check did not return results yet (OpenJarvis will fall back to ddgs if needed)." >&2
+        fi
+      else
+        echo "Warning: Timed out waiting for SearXNG /healthz at ${SEARXNG_URL} (OpenJarvis will fall back to ddgs)." >&2
+      fi
+    else
+      SEARXNG_STARTED=0
+      echo "Warning: Failed to start SearXNG container (is Docker/Podman running?). Continuing with ddgs fallback." >&2
+    fi
+  fi
+fi
 
 # 1. Start OpenJarvis API server
 SERVER_ARGS=(serve --host "$HOST" --port "$API_PORT")
@@ -251,8 +327,11 @@ echo "============================================================"
 echo "OpenJarvis is running and connected:"
 echo "  Frontend UI : ${FRONTEND_URL}"
 echo "  Backend API : http://${BACKEND_CONNECT_HOST}:${API_PORT}"
+if [[ "$SEARXNG_STARTED" -eq 1 ]]; then
+  echo "  SearXNG     : ${SEARXNG_URL} (managed container)"
+fi
 echo "  Proxy routes: /v1, /api, /health (HTTP + WS) -> Backend API"
-echo "Press Ctrl+C to stop both servers."
+echo "Press Ctrl+C to stop all services."
 echo "============================================================"
 echo ""
 

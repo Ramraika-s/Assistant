@@ -1598,3 +1598,140 @@ export async function fetchAllAvailableModels(): Promise<ModelInfo[]> {
   }
   return Array.from(byId.values());
 }
+
+// ---------------------------------------------------------------------------
+// Web & Internet Access Control Plane (/api/web/*)
+// ---------------------------------------------------------------------------
+
+export interface WebRegionPreset {
+  key: string;
+  label: string;
+}
+
+export interface WebAgentAccess {
+  id: string;
+  name: string;
+  agent_type: string;
+  offline_only: boolean;
+}
+
+export interface WebCacheStats {
+  search_entries: number;
+  fetch_entries: number;
+  total_entries: number;
+  db_size_bytes: number;
+}
+
+export interface WebSettingsResponse {
+  online_enabled: boolean;
+  default_region: string;
+  region_presets: WebRegionPreset[];
+  blocked_domains: string[];
+  proxy_url: string | null;
+  proxy_configured: boolean;
+  agents: WebAgentAccess[];
+  agent_offline_only: Record<string, boolean>;
+  cache_stats: WebCacheStats;
+}
+
+export interface WebSettingsPatch {
+  online_enabled?: boolean;
+  default_region?: string;
+  blocked_domains?: string[];
+  proxy_url?: string | null;
+  clear_proxy?: boolean;
+  agent_offline_only?: Record<string, boolean>;
+}
+
+export interface WebStatusResponse {
+  state: 'searxng_active' | 'ddgs_fallback' | 'unavailable' | 'offline';
+  label: string;
+  reason?: string | null;
+}
+
+export interface WebCacheClearResponse {
+  cleared_search: number;
+  cleared_fetch: number;
+  cleared_total: number;
+  cache_stats: WebCacheStats;
+}
+
+export interface SaveWebPageResponse {
+  status: 'saved' | 'updated' | 'already_saved';
+  collection: string;
+  chunks_saved: number;
+  url: string;
+  canonical_url: string;
+  title: string;
+  content_hash: string;
+  from_cache: boolean;
+  tainted: boolean;
+}
+
+export async function fetchWebSettings(): Promise<WebSettingsResponse> {
+  const res = await apiFetch('/api/web/settings');
+  if (!res.ok) {
+    throw new Error(`Failed to fetch web settings (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function patchWebSettings(
+  patch: WebSettingsPatch,
+): Promise<WebSettingsResponse> {
+  const res = await apiFetch('/api/web/settings', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    const payload = await res.json().catch(() => null);
+    const detail =
+      typeof payload?.detail === 'string'
+        ? payload.detail
+        : payload?.detail?.message || `Failed to update web settings (${res.status})`;
+    const err = new Error(detail) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
+}
+
+export async function fetchWebStatus(): Promise<WebStatusResponse> {
+  const res = await apiFetch('/api/web/status');
+  if (!res.ok) {
+    throw new Error(`Failed to fetch web status (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function clearWebCache(): Promise<WebCacheClearResponse> {
+  const res = await apiFetch('/api/web/cache/clear', { method: 'POST' });
+  if (!res.ok) {
+    throw new Error(`Failed to clear web cache (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function saveWebPageToKb(payload: {
+  url: string;
+  title?: string;
+  tags?: string[];
+}): Promise<SaveWebPageResponse> {
+  const res = await apiFetch('/api/web/save-to-kb', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => null);
+    const msg =
+      typeof data?.detail === 'string'
+        ? data.detail
+        : data?.detail?.message || `Failed to save page (${res.status})`;
+    const err = new Error(msg) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
+}

@@ -26,7 +26,9 @@ from openjarvis.intelligence import (
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_TOOLS = frozenset({"think", "calculator", "web_search"})
+_DEFAULT_TOOLS = frozenset(
+    {"think", "calculator", "web_search", "web_fetch", "save_web_page"}
+)
 
 
 def _resolve_server_cors_origins(configured: object) -> list[str]:

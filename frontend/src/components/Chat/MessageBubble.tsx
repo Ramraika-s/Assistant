@@ -9,6 +9,7 @@ import { Copy, Check, ChevronDown, ChevronRight, Sparkles, Database } from 'luci
 import { AudioPlayer } from './AudioPlayer';
 import { ToolCallCard } from './ToolCallCard';
 import { ResearchTimeline } from './ResearchTimeline';
+import { WebSourceCards, extractWebSourcesFromToolCalls } from './WebSourceCards';
 import { rehypeCitations } from '../../lib/rehype-citations';
 import { XRayFooter } from './XRayFooter';
 import { SpeakMessageButton } from './SpeakMessageButton';
@@ -264,6 +265,11 @@ export function MessageBubble({ message, isLive = false }: Props) {
     return base;
   }, [sourcesMap]);
 
+  const webSources = useMemo(
+    () => extractWebSourcesFromToolCalls(message.toolCalls),
+    [message.toolCalls],
+  );
+
   if (isUser) {
     return (
       <div className="flex justify-end mb-4">
@@ -330,6 +336,9 @@ export function MessageBubble({ message, isLive = false }: Props) {
           </ReactMarkdown>
         </div>
       )}
+
+      {/* Deduplicated Web Source Cards with Save to KB */}
+      {!isUser && webSources.length > 0 && <WebSourceCards sources={webSources} />}
 
       {/* Collapsible retrieval provenance badge */}
       {!isUser && message.context && <ContextProvenanceBadge context={message.context} />}

@@ -83,6 +83,12 @@ class KnowledgeSearchTool(BaseTool):
                             "Exclude documents after this ISO 8601 timestamp."
                         ),
                     },
+                    "collection": {
+                        "type": "string",
+                        "description": (
+                            "Optional collection filter (e.g. 'web_captures')."
+                        ),
+                    },
                     "top_k": {
                         "type": "integer",
                         "description": "Maximum number of results (default 10).",
@@ -125,7 +131,7 @@ class KnowledgeSearchTool(BaseTool):
         top_k = max(1, top_k)
 
         filters: dict[str, Optional[str]] = {}
-        for name in ("source", "doc_type", "author", "since", "until"):
+        for name in ("source", "doc_type", "author", "since", "until", "collection"):
             value = params.get(name)
             if value is not None and not isinstance(value, str):
                 return ToolResult(
@@ -140,28 +146,33 @@ class KnowledgeSearchTool(BaseTool):
         author = filters["author"]
         since = filters["since"]
         until = filters["until"]
+        collection = filters["collection"]
 
         try:
             if self._retriever is not None:
-                results = self._retriever.retrieve(
-                    query,
-                    top_k=top_k,
-                    source=source or "",
-                    doc_type=doc_type or "",
-                    author=author or "",
-                    since=since or "",
-                    until=until or "",
-                )
+                ret_kwargs: dict[str, Any] = {
+                    "top_k": top_k,
+                    "source": source or "",
+                    "doc_type": doc_type or "",
+                    "author": author or "",
+                    "since": since or "",
+                    "until": until or "",
+                }
+                if collection:
+                    ret_kwargs["collection"] = collection
+                results = self._retriever.retrieve(query, **ret_kwargs)
             else:
-                results = self._store.retrieve(  # type: ignore[union-attr]
-                    query,
-                    top_k=top_k,
-                    source=source,
-                    doc_type=doc_type,
-                    author=author,
-                    since=since,
-                    until=until,
-                )
+                store_kwargs: dict[str, Any] = {
+                    "top_k": top_k,
+                    "source": source,
+                    "doc_type": doc_type,
+                    "author": author,
+                    "since": since,
+                    "until": until,
+                }
+                if collection:
+                    store_kwargs["collection"] = collection
+                results = self._store.retrieve(query, **store_kwargs)  # type: ignore[union-attr]
         except Exception as exc:
             return ToolResult(
                 tool_name="knowledge_search",
@@ -187,7 +198,12 @@ class KnowledgeSearchTool(BaseTool):
 
             # Build header line
             header_parts: list[str] = []
-            if src_label:
+            collection_label = meta.get("collection", "")
+            is_tainted = bool(meta.get("tainted")) or collection_label == "web_captures"
+            if is_tainted:
+                tag_bits = [b for b in (src_label or "web", collection_label, "UNTRUSTED WEB CAPTURE") if b]
+                header_parts.append(f"[{' | '.join(tag_bits)}]")
+            elif src_label:
                 header_parts.append(f"[{src_label}]")
             if title:
                 header_parts.append(title)

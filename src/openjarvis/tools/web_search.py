@@ -1,823 +1,897 @@
-"""Web search tool — You.com or Tavily, with a DuckDuckGo fallback.
+"""100% Free, SSRF-safe, Model-Agnostic Web Search Tool.
 
-Engine selection is explicit (``engine=`` or ``OPENJARVIS_WEB_SEARCH_ENGINE``)
-rather than a chain of ``try``/``except`` layers. The default, ``"auto"``,
-resolves to whichever engine the environment can actually serve, preferring an
-API-backed engine over the DuckDuckGo HTML scrape:
+Strictly free search waterfall:
+  1. Primary: Local SearXNG Docker instance (``SEARXNG_URL``, default
+     ``http://127.0.0.1:8888``) — NEVER routed through outbound proxy.
+  2. Silent fallback: ``ddgs`` (run via ``asyncio.to_thread`` with outbound
+     proxy and 1 retry on ``DDGSException`` / empty result).
 
-* ``TAVILY_API_KEY`` set → Tavily (unchanged for existing installs)
-* ``YOUDOTCOM_API_KEY`` set → You.com, keyed
-* ``SERPLY_API_KEY`` set → Serply, a Google SERP proxy
-* ``FIRECRAWL_API_KEY`` set, or ``FIRECRAWL_API_URL`` pointing at a
-  self-hosted instance → Firecrawl, which also returns URL lookups (including
-  PDFs) as markdown
-* none of them → You.com, keyless free tier (no signup, rate limited per IP)
-
-The keyless tier is what makes a fresh install API-backed with zero config.
-DuckDuckGo remains the last resort for every engine, and dropping to it is now
-logged at WARNING with the reason, so a typo'd key no longer looks identical to
-a working install with quieter results.
+Keyless You.com and paid engines are removed from the default waterfall.
+URL fetching is separated into the dedicated ``web_fetch`` tool.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
-from typing import Any
-from urllib.parse import urljoin
+import random
+import re
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
-from openjarvis import __version__
+import httpx
+
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
-from openjarvis.security.ssrf import check_ssrf
+from openjarvis.tools._async_runtime import get_execution_context, run_async
 from openjarvis.tools._stubs import BaseTool, ToolSpec
+from openjarvis.tools._web_security import wrap_untrusted_web_content
+from openjarvis.tools.web_cache import (
+    build_search_cache_key,
+    canonicalize_url,
+    get_web_cache,
+)
+from openjarvis.tools.web_fetch import fetch_url_async
+from openjarvis.tools.web_settings import (
+    REGION_PRESETS,
+    find_blocked_domain,
+    get_region_preset,
+    get_web_settings,
+    host_matches_domain,
+    is_local_url,
+    is_web_access_enabled,
+    normalize_domain_list,
+)
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_SEARXNG_URL = "http://127.0.0.1:8888"
+SEARXNG_URL_ENV = "SEARXNG_URL"
 
-YOUCOM_KEYED_SEARCH_URL = "https://api.you.com/v1/search"
-YOUCOM_KEYLESS_SEARCH_URL = "https://api.you.com/v1/agents/search"
-YOUCOM_CONTENTS_URL = "https://api.you.com/v1/contents"
-YOUCOM_API_KEY_ENV = "YOUDOTCOM_API_KEY"
-
-SERPLY_SEARCH_URL = "https://api.serply.io/v1/search"
-SERPLY_API_KEY_ENV = "SERPLY_API_KEY"
-# Two-letter country code asking Serply for a locale-specific Google result
-# set. Unset means the API answers from its own default region.
-SERPLY_LOCATION_ENV = "SERPLY_PROXY_LOCATION"
-
-FIRECRAWL_API_KEY_ENV = "FIRECRAWL_API_KEY"
-# Base URL of the Firecrawl API. Point it at a self-hosted Firecrawl to run
-# page fetches on an instance you operate; that instance still sends search
-# queries to its own configured search backend.
-FIRECRAWL_API_URL_ENV = "FIRECRAWL_API_URL"
-FIRECRAWL_DEFAULT_API_URL = "https://api.firecrawl.dev"
-FIRECRAWL_ORIGIN = "openjarvis"
-# PDFs are billed per page, and only the first max_chars of the markdown are
-# kept, so parsing stops after a few pages.
-FIRECRAWL_PDF_MAX_PAGES = 3
-# Server-side scrape timeout, below the client timeout so a slow page fails on
-# Firecrawl's side first instead of being abandoned mid-scrape.
-FIRECRAWL_SCRAPE_TIMEOUT_MS = 45000
-# Search descriptions can run to several thousand characters of page text, so
-# each one is cut to a snippet that a small local model can take five of.
-FIRECRAWL_SNIPPET_CHARS = 500
-FIRECRAWL_KEYS_URL = (
-    "https://www.firecrawl.dev/app/api-keys"
-    "?utm_source=openjarvis&utm_medium=integration"
-)
-
-ENGINE_ENV = "OPENJARVIS_WEB_SEARCH_ENGINE"
-ENGINES = ("auto", "youcom", "tavily", "duckduckgo", "serply", "firecrawl")
-
-# Identifies OpenJarvis to You.com. The keyless tier carries no API key, so the
-# User-Agent is the only attribution signal; sent to You.com hosts only.
-YOUCOM_USER_AGENT = (
-    f"openjarvis/{__version__} youdotcom-integration/open-jarvis-openjarvis"
-)
-
-_MAX_FETCH_REDIRECTS = 5
-_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
-
-# Keyless tier exhaustion (402) and per-IP throttling (429) both mean "get a
-# key", which is a different remedy from a generic HTTP failure.
-_KEYLESS_LIMIT_STATUSES = (402, 429)
-YOUCOM_PLATFORM_URL = (
-    "https://you.com/platform"
-    "?utm_source=open-jarvis-openjarvis&utm_medium=oss_integration"
-    "&utm_campaign=2026-09-oss-integrations&utm_content=error-message"
-)
-_KEY_UPGRADE_HINT = (
-    f"You.com keyless free-tier limit reached. Set {YOUCOM_API_KEY_ENV} for "
-    f"higher limits — a free key is available at {YOUCOM_PLATFORM_URL}"
-)
+_BARE_URL_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
+_SEARXNG_CATEGORY_MAP: Dict[str, str] = {
+    "general": "general",
+    "news": "news",
+    "code": "it",
+    "science": "science",
+}
+_DDGS_TIMELIMIT_MAP: Dict[str, str] = {
+    "day": "d",
+    "week": "w",
+    "month": "m",
+    "year": "y",
+}
+_FILETYPE_EXTS = frozenset({"pdf", "md", "doc"})
 
 
-class _WebSearchEngineError(RuntimeError):
-    """An engine failed in a way that should be reported, not swallowed."""
+def get_searxng_url() -> str:
+    return (os.environ.get(SEARXNG_URL_ENV) or DEFAULT_SEARXNG_URL).strip().rstrip("/")
+
+
+# ---------------------------------------------------------------------------
+# SearXNG Circuit Breaker (shared with GET /api/web/status)
+# ---------------------------------------------------------------------------
+
+
+class SearxngCircuitBreaker:
+    """Opens for ``cooldown_seconds`` after ``failure_threshold`` consecutive failures."""
+
+    def __init__(
+        self, *, failure_threshold: int = 2, cooldown_seconds: float = 30.0
+    ) -> None:
+        self._threshold = int(failure_threshold)
+        self._cooldown = float(cooldown_seconds)
+        self._lock = threading.Lock()
+        self._consecutive_failures = 0
+        self._open_until: float = 0.0
+        self._last_failure_reason: Optional[str] = None
+
+    def is_open(self) -> bool:
+        with self._lock:
+            if self._open_until <= 0.0:
+                return False
+            if time.monotonic() >= self._open_until:
+                # Cooldown elapsed -> allow a half-open probe
+                self._open_until = 0.0
+                return False
+            return True
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._consecutive_failures = 0
+            self._open_until = 0.0
+            self._last_failure_reason = None
+
+    def record_failure(self, reason: str) -> None:
+        with self._lock:
+            self._consecutive_failures += 1
+            self._last_failure_reason = reason
+            if self._consecutive_failures >= self._threshold:
+                self._open_until = time.monotonic() + self._cooldown
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            now = time.monotonic()
+            is_open = self._open_until > now
+            return {
+                "is_open": is_open,
+                "consecutive_failures": self._consecutive_failures,
+                "cooldown_remaining_s": max(0.0, self._open_until - now)
+                if is_open
+                else 0.0,
+                "last_failure_reason": self._last_failure_reason,
+            }
+
+    def reset(self) -> None:
+        with self._lock:
+            self._consecutive_failures = 0
+            self._open_until = 0.0
+            self._last_failure_reason = None
+
+
+if "_SEARXNG_BREAKER" not in globals():
+    _SEARXNG_BREAKER = SearxngCircuitBreaker()
+
+
+def get_searxng_circuit_breaker() -> SearxngCircuitBreaker:
+    """Return the shared SearXNG circuit breaker instance."""
+    return _SEARXNG_BREAKER
+
+
+# ---------------------------------------------------------------------------
+# Smart Region, Query Operators & Post-Filtering
+# ---------------------------------------------------------------------------
+
+
+def resolve_smart_region(
+    *,
+    requested_region: Optional[str],
+    category: str,
+    default_region: str,
+) -> str:
+    """Smart India-to-Global region rule.
+
+    - Valid explicit caller ``region`` wins.
+    - Else ``category in ("code", "science")`` auto-widens to ``"global"``.
+    - Else uses ``default_region`` (default ``"in-en"``).
+    """
+    if requested_region:
+        key = requested_region.strip().lower()
+        if key in REGION_PRESETS:
+            return key
+    if (category or "general").strip().lower() in ("code", "science"):
+        return "global"
+    return default_region if default_region in REGION_PRESETS else "in-en"
+
+
+def build_effective_query(
+    query: str,
+    *,
+    include_domains: List[str],
+    exclude_domains: List[str],
+    filetype: Optional[str],
+) -> str:
+    """Append ``site:``, ``-site:``, and ``filetype:`` operators only when absent."""
+    parts = [query.strip()]
+    low = query.lower()
+
+    if include_domains and "site:" not in low:
+        if len(include_domains) == 1:
+            parts.append(f"site:{include_domains[0]}")
+        else:
+            joined = " OR ".join(f"site:{d}" for d in include_domains)
+            parts.append(f"({joined})")
+
+    for dom in exclude_domains:
+        token = f"-site:{dom}"
+        if token not in low:
+            parts.append(token)
+
+    if filetype and filetype in _FILETYPE_EXTS and "filetype:" not in low:
+        parts.append(f"filetype:{filetype}")
+
+    return " ".join(p for p in parts if p)
+
+
+def _matches_filetype(url: str, filetype: str) -> bool:
+    path = (urlparse(url).path or "").lower()
+    if filetype == "pdf":
+        return path.endswith(".pdf") or "/pdf/" in path
+    if filetype == "md":
+        return path.endswith(".md") or path.endswith(".markdown")
+    if filetype == "doc":
+        return path.endswith(".doc") or path.endswith(".docx")
+    return True
+
+
+def _post_filter_and_dedupe(
+    items: List[Dict[str, Any]],
+    *,
+    include_domains: List[str],
+    exclude_domains: List[str],
+    filetype: Optional[str],
+    max_results: int,
+) -> List[Dict[str, Any]]:
+    """Filter by include/exclude domains (with subdomains), filetype, and canonical URL dedupe."""
+    out: List[Dict[str, Any]] = []
+    seen_canon: set[str] = set()
+    for item in items:
+        url = (item.get("url") or "").strip()
+        if not url or not url.lower().startswith(("http://", "https://")):
+            continue
+        host = (urlparse(url).hostname or "").lower()
+        if not host:
+            continue
+        if exclude_domains and any(
+            host_matches_domain(host, d) for d in exclude_domains
+        ):
+            continue
+        if include_domains and not any(
+            host_matches_domain(host, d) for d in include_domains
+        ):
+            continue
+        if filetype and not _matches_filetype(url, filetype):
+            continue
+        canon = canonicalize_url(url)
+        if canon in seen_canon:
+            continue
+        seen_canon.add(canon)
+        item_copy = dict(item)
+        item_copy["domain"] = host
+        out.append(item_copy)
+        if len(out) >= max_results:
+            break
+    return out
+
+
+def _parse_iso_dt(raw: Any) -> Optional[datetime]:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _filter_week_results(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Boost/filter SearXNG ``month`` results to items published within the last 7 days.
+
+    Keeps undated items only when fewer than 3 dated items match within 7 days.
+    """
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    recent_dated: list[Dict[str, Any]] = []
+    undated: list[Dict[str, Any]] = []
+    for item in items:
+        dt = _parse_iso_dt(item.get("published_date"))
+        if dt is None:
+            undated.append(item)
+        elif dt >= cutoff:
+            recent_dated.append(item)
+    if len(recent_dated) >= 3:
+        return recent_dated
+    return recent_dated + undated
+
+
+# ---------------------------------------------------------------------------
+# Search Backends: Primary (SearXNG) & Silent Fallback (ddgs)
+# ---------------------------------------------------------------------------
+
+
+async def _search_searxng(
+    effective_query: str,
+    *,
+    category: str,
+    time_range: Optional[str],
+    region_key: str,
+    page: int,
+) -> List[Dict[str, Any]]:
+    base_url = get_searxng_url()
+    preset = get_region_preset(region_key)
+    sx_cat = _SEARXNG_CATEGORY_MAP.get(category, "general")
+    params: Dict[str, Any] = {
+        "q": effective_query,
+        "format": "json",
+        "categories": sx_cat,
+        "language": preset["searxng_language"],
+        "pageno": page,
+    }
+    if time_range == "week":
+        params["time_range"] = "month"
+    elif time_range in ("day", "month", "year"):
+        params["time_range"] = time_range
+
+    # CRITICAL PROXY RULE: Never pass external proxy to local SearXNG!
+    client_kwargs: Dict[str, Any] = {
+        "timeout": 6.0,
+        "trust_env": False,
+    }
+    if not is_local_url(base_url):
+        proxy = get_web_settings().proxy_url
+        if proxy:
+            client_kwargs["proxy"] = proxy
+
+    async with httpx.AsyncClient(**client_kwargs) as client:
+        resp = await client.get(f"{base_url}/search", params=params)
+        if resp.status_code == 403:
+            raise RuntimeError(
+                "SearXNG returned HTTP 403 (ensure search.formats includes 'json' in settings.yml)"
+            )
+        if resp.status_code >= 500:
+            raise RuntimeError(f"SearXNG server error HTTP {resp.status_code}")
+        resp.raise_for_status()
+        payload = resp.json()
+
+    raw_results = payload.get("results") or []
+    normalized: List[Dict[str, Any]] = []
+    for r in raw_results:
+        if not isinstance(r, dict):
+            continue
+        normalized.append(
+            {
+                "title": (r.get("title") or "Untitled").strip(),
+                "url": (r.get("url") or "").strip(),
+                "snippet": (r.get("content") or r.get("snippet") or "").strip(),
+                "published_date": r.get("publishedDate") or r.get("pubdate") or "",
+                "engine": r.get("engine") or "searxng",
+            }
+        )
+
+    if time_range == "week":
+        normalized = _filter_week_results(normalized)
+    return normalized
+
+
+def _run_ddgs_sync(
+    effective_query: str,
+    *,
+    category: str,
+    time_range: Optional[str],
+    ddgs_region: str,
+    max_results: int,
+    proxy_url: Optional[str],
+    backend: str = "auto",
+) -> List[Dict[str, Any]]:
+    """Module-level synchronous ``ddgs`` wrapper (clean mock target for unit tests)."""
+    from ddgs import DDGS
+
+    timelimit = _DDGS_TIMELIMIT_MAP.get(time_range or "", None)
+    ddgs = DDGS(proxy=proxy_url, timeout=10)
+    if category == "news":
+        raw = list(
+            ddgs.news(
+                effective_query,
+                region=ddgs_region,
+                timelimit=timelimit,
+                max_results=max_results,
+            )
+        )
+        return [
+            {
+                "title": (r.get("title") or "Untitled").strip(),
+                "url": (r.get("url") or "").strip(),
+                "snippet": (r.get("body") or "").strip(),
+                "published_date": r.get("date") or "",
+                "source": r.get("source") or "",
+                "engine": "ddgs",
+            }
+            for r in raw
+            if isinstance(r, dict)
+        ]
+
+    raw = list(
+        ddgs.text(
+            effective_query,
+            region=ddgs_region,
+            timelimit=timelimit,
+            max_results=max_results,
+            backend=backend,
+        )
+    )
+    return [
+        {
+            "title": (r.get("title") or "Untitled").strip(),
+            "url": (r.get("href") or r.get("url") or "").strip(),
+            "snippet": (r.get("body") or r.get("snippet") or "").strip(),
+            "published_date": "",
+            "engine": "ddgs",
+        }
+        for r in raw
+        if isinstance(r, dict)
+    ]
+
+
+async def _search_ddgs_with_retry(
+    effective_query: str,
+    *,
+    category: str,
+    time_range: Optional[str],
+    region_key: str,
+    max_results: int,
+    proxy_url: Optional[str],
+) -> List[Dict[str, Any]]:
+    try:
+        from ddgs.exceptions import DDGSException
+    except ImportError:
+        DDGSException = Exception  # type: ignore[misc,assignment]
+
+    ddgs_region = get_region_preset(region_key)["ddgs_region"]
+    fetch_count = max(max_results * 2, 10)
+
+    try:
+        first = await asyncio.to_thread(
+            _run_ddgs_sync,
+            effective_query,
+            category=category,
+            time_range=time_range,
+            ddgs_region=ddgs_region,
+            max_results=fetch_count,
+            proxy_url=proxy_url,
+            backend="auto",
+        )
+        if first:
+            return first
+    except DDGSException as exc:
+        logger.debug(
+            "ddgs primary attempt failed (%s); retrying with fallback backends", exc
+        )
+    except Exception as exc:
+        logger.debug(
+            "ddgs primary attempt error (%s); retrying with fallback backends", exc
+        )
+
+    # 1 retry with 0.5-1.0s jitter and explicit backend list
+    await asyncio.sleep(random.uniform(0.5, 1.0))
+    try:
+        return await asyncio.to_thread(
+            _run_ddgs_sync,
+            effective_query,
+            category=category,
+            time_range=time_range,
+            ddgs_region=ddgs_region,
+            max_results=fetch_count,
+            proxy_url=proxy_url,
+            backend="bing,brave,yahoo",
+        )
+    except DDGSException as exc:
+        logger.warning("ddgs retry failed: %s", exc)
+        return []
+    except Exception as exc:
+        logger.warning("ddgs retry error: %s", exc)
+        return []
+
+
+# ---------------------------------------------------------------------------
+# Main async search orchestration
+# ---------------------------------------------------------------------------
+
+
+async def search_web_async(
+    query: str,
+    *,
+    category: str = "general",
+    time_range: Optional[str] = None,
+    region: Optional[str] = None,
+    include_domains: Optional[List[str]] = None,
+    exclude_domains: Optional[List[str]] = None,
+    filetype: Optional[str] = None,
+    max_results: int = 8,
+    page: int = 1,
+    fetch_top_n: int = 0,
+    refresh: bool = False,
+    agent_id: Optional[str] = None,
+) -> ToolResult:
+    """Execute a free, SSRF-safe web search with SearXNG primary -> ddgs fallback."""
+    effective_agent = (
+        agent_id if agent_id is not None else get_execution_context().agent_id
+    )
+    if not is_web_access_enabled(agent_id=effective_agent):
+        return ToolResult(
+            tool_name="web_search",
+            content=(
+                "Web access is disabled because OpenJarvis (or this agent) "
+                "is currently in Offline mode."
+            ),
+            success=False,
+            metadata={"error": "offline_mode"},
+        )
+
+    raw_query = (query or "").strip()
+    if not raw_query:
+        return ToolResult(
+            tool_name="web_search",
+            content="No query provided.",
+            success=False,
+            metadata={"error": "empty_query"},
+        )
+
+    # Bare URL guard: ONLY when the entire query is a single http(s) URL
+    if _BARE_URL_RE.match(raw_query):
+        return ToolResult(
+            tool_name="web_search",
+            content=(
+                f"'{raw_query}' is a direct URL. Use web_fetch(url=\"{raw_query}\") "
+                "to read its contents instead of web_search."
+            ),
+            success=False,
+            metadata={"hint": "use_web_fetch", "url": raw_query},
+        )
+
+    cat = (category or "general").strip().lower()
+    if cat not in _SEARXNG_CATEGORY_MAP:
+        cat = "general"
+
+    tr = (time_range or "").strip().lower() or None
+    if tr not in (None, "day", "week", "month", "year"):
+        tr = None
+
+    ft = (filetype or "").strip().lower() or None
+    if ft not in _FILETYPE_EXTS:
+        ft = None
+
+    clamped_max = max(1, min(15, int(max_results or 8)))
+    clamped_page = max(1, min(5, int(page or 1)))
+    clamped_fetch_n = max(0, min(3, int(fetch_top_n or 0)))
+
+    settings = get_web_settings()
+    resolved_region = resolve_smart_region(
+        requested_region=region,
+        category=cat,
+        default_region=settings.default_region,
+    )
+
+    clean_include = normalize_domain_list(include_domains)
+    merged_exclude = normalize_domain_list(
+        list(exclude_domains or []) + list(settings.blocked_domains)
+    )
+
+    cache_key = build_search_cache_key(
+        query=raw_query,
+        category=cat,
+        time_range=tr,
+        region=resolved_region,
+        include_domains=clean_include,
+        exclude_domains=merged_exclude,
+        filetype=ft,
+        page=clamped_page,
+        max_results=clamped_max,
+    )
+
+    cache = get_web_cache()
+    results: List[Dict[str, Any]] = []
+    engine_used = "searxng"
+    fallback_reason: Optional[str] = None
+    from_cache = False
+
+    if not refresh:
+        cached = await cache.get_search(cache_key)
+        if cached and cached.get("results"):
+            results = list(cached["results"])
+            engine_used = str(cached.get("engine") or "cache")
+            from_cache = True
+
+    if not from_cache:
+        effective_query = build_effective_query(
+            raw_query,
+            include_domains=clean_include,
+            exclude_domains=merged_exclude,
+            filetype=ft,
+        )
+
+        breaker = get_searxng_circuit_breaker()
+        sx_results: List[Dict[str, Any]] = []
+        need_ddgs = False
+
+        if breaker.is_open():
+            need_ddgs = True
+            fallback_reason = (
+                breaker.snapshot().get("last_failure_reason") or "circuit_open"
+            )
+        else:
+            try:
+                raw_sx = await _search_searxng(
+                    effective_query,
+                    category=cat,
+                    time_range=tr,
+                    region_key=resolved_region,
+                    page=clamped_page,
+                )
+                breaker.record_success()
+                sx_results = _post_filter_and_dedupe(
+                    raw_sx,
+                    include_domains=clean_include,
+                    exclude_domains=merged_exclude,
+                    filetype=ft,
+                    max_results=clamped_max,
+                )
+                if clamped_page == 1 and len(sx_results) < 3:
+                    need_ddgs = True
+                    fallback_reason = f"searxng_low_results ({len(sx_results)})"
+            except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+                breaker.record_failure(reason)
+                fallback_reason = reason
+                need_ddgs = True
+                logger.warning(
+                    "SearXNG search failed (%s); falling back to ddgs", reason
+                )
+
+        if need_ddgs:
+            ddgs_raw = await _search_ddgs_with_retry(
+                effective_query,
+                category=cat,
+                time_range=tr,
+                region_key=resolved_region,
+                max_results=clamped_max,
+                proxy_url=settings.proxy_url,
+            )
+            ddgs_filtered = _post_filter_and_dedupe(
+                ddgs_raw,
+                include_domains=clean_include,
+                exclude_domains=merged_exclude,
+                filetype=ft,
+                max_results=clamped_max,
+            )
+            if sx_results:
+                # Merge SearXNG hits first, then unique ddgs hits
+                results = _post_filter_and_dedupe(
+                    sx_results + ddgs_filtered,
+                    include_domains=clean_include,
+                    exclude_domains=merged_exclude,
+                    filetype=ft,
+                    max_results=clamped_max,
+                )
+                engine_used = "searxng+ddgs" if ddgs_filtered else "searxng"
+            else:
+                results = ddgs_filtered
+                engine_used = "ddgs"
+        else:
+            results = sx_results
+            engine_used = "searxng"
+
+        # Never cache empty [] results
+        if results:
+            await cache.put_search(
+                cache_key,
+                {
+                    "engine": engine_used,
+                    "region": resolved_region,
+                    "results": results,
+                },
+            )
+
+    # Auto-read top N URLs concurrently (Tier 1 + Tier 2 ONLY: allow_browser=False)
+    auto_reads: Dict[str, str] = {}
+    if clamped_fetch_n > 0 and results:
+        urls_to_read: list[str] = []
+        for item in results:
+            u = item.get("url", "")
+            if u and not find_blocked_domain(u, merged_exclude):
+                urls_to_read.append(u)
+            if len(urls_to_read) >= clamped_fetch_n:
+                break
+
+        if urls_to_read:
+
+            async def _read_one(target_u: str) -> Tuple[str, str]:
+                res = await fetch_url_async(
+                    target_u,
+                    focus_query=raw_query,
+                    detail="compact",
+                    allow_browser=False,
+                    agent_id=effective_agent,
+                )
+                return target_u, (res.content if res.success else "")
+
+            try:
+                gathered = await asyncio.wait_for(
+                    asyncio.gather(
+                        *(_read_one(u) for u in urls_to_read),
+                        return_exceptions=True,
+                    ),
+                    timeout=15.0,
+                )
+                for entry in gathered:
+                    if isinstance(entry, tuple) and entry[1]:
+                        auto_reads[entry[0]] = entry[1]
+            except asyncio.TimeoutError:
+                logger.debug("web_search fetch_top_n hit 15s overall timeout budget")
+
+    if not results:
+        return ToolResult(
+            tool_name="web_search",
+            content="No results found.",
+            success=True,
+            metadata={
+                "num_results": 0,
+                "engine": engine_used,
+                "region": resolved_region,
+                "from_cache": from_cache,
+                "fallback_reason": fallback_reason,
+                "sources": [],
+            },
+        )
+
+    formatted_parts: list[str] = []
+    for idx, item in enumerate(results, start=1):
+        lines = [
+            f"### {idx}. {item['title']}",
+            f"Source: {item['url']}",
+        ]
+        if item.get("published_date"):
+            lines.append(f"Date: {item['published_date']}")
+        if item.get("snippet"):
+            lines.append(f"Summary: {item['snippet']}")
+        if item["url"] in auto_reads:
+            lines.append(f"\nExcerpt:\n{auto_reads[item['url']]}")
+        formatted_parts.append("\n".join(lines))
+
+    body = "\n\n---\n\n".join(formatted_parts)
+    wrapped = wrap_untrusted_web_content(
+        body,
+        title=f"Search: {raw_query}",
+        tier=engine_used,
+        mode="search",
+    )
+
+    sources_meta = [
+        {
+            "title": item["title"],
+            "url": item["url"],
+            "domain": item.get("domain") or (urlparse(item["url"]).hostname or ""),
+            "snippet": item.get("snippet", ""),
+            "published_date": item.get("published_date", ""),
+            "engine": item.get("engine", engine_used),
+        }
+        for item in results
+    ]
+
+    return ToolResult(
+        tool_name="web_search",
+        content=wrapped,
+        success=True,
+        metadata={
+            "num_results": len(results),
+            "engine": engine_used,
+            "region": resolved_region,
+            "from_cache": from_cache,
+            "fallback_reason": fallback_reason,
+            "sources": sources_meta,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Registered BaseTool
+# ---------------------------------------------------------------------------
 
 
 @ToolRegistry.register("web_search")
 class WebSearchTool(BaseTool):
-    """Search the web via You.com or Tavily, falling back to DuckDuckGo."""
+    """Search the web via local SearXNG with silent ddgs fallback (100% free)."""
 
     tool_id = "web_search"
     is_local = False
 
-    def __init__(
-        self,
-        api_key: str | None = None,
-        max_results: int = 5,
-        *,
-        engine: str | None = None,
-        youcom_api_key: str | None = None,
-        serply_api_key: str | None = None,
-        serply_location: str | None = None,
-        firecrawl_api_key: str | None = None,
-        firecrawl_api_url: str | None = None,
-    ):
-        """Configure the search engine.
-
-        ``api_key`` remains the Tavily key, positionally, for backwards
-        compatibility. ``engine`` is one of :data:`ENGINES`; when omitted it
-        comes from ``OPENJARVIS_WEB_SEARCH_ENGINE`` and defaults to ``"auto"``.
-        An unknown engine name falls back to ``"auto"`` with a warning rather
-        than raising, so a typo in the environment cannot break tool loading.
-        """
-        self._api_key = api_key or os.environ.get("TAVILY_API_KEY")
-        self._youcom_api_key = youcom_api_key or os.environ.get(YOUCOM_API_KEY_ENV)
-        self._serply_api_key = serply_api_key or os.environ.get(SERPLY_API_KEY_ENV)
-        self._serply_location = serply_location or os.environ.get(SERPLY_LOCATION_ENV)
-        self._firecrawl_api_key = (
-            firecrawl_api_key or os.environ.get(FIRECRAWL_API_KEY_ENV) or ""
-        ).strip() or None
-        self._firecrawl_api_url = (
-            (firecrawl_api_url or os.environ.get(FIRECRAWL_API_URL_ENV) or "")
-            .strip()
-            .rstrip("/")
-        ) or FIRECRAWL_DEFAULT_API_URL
-        # Self-hosted instances usually run without auth, so a custom URL
-        # enables the engine even when no key is set.
-        self._firecrawl_self_hosted = (
-            self._firecrawl_api_url != FIRECRAWL_DEFAULT_API_URL
-        )
-        self._max_results = max_results
-
-        requested = (engine or os.environ.get(ENGINE_ENV) or "auto").strip().lower()
-        if requested not in ENGINES:
-            logger.warning(
-                "Unknown web search engine %r (expected one of %s); using 'auto'",
-                requested,
-                ", ".join(ENGINES),
-            )
-            requested = "auto"
-        self._engine = requested
-
-    def _resolve_engine(self) -> str:
-        """Resolve ``auto`` to a concrete engine from what the env can serve.
-
-        Keyed engines come first, in the order they were added, so every
-        install that already had a key resolves exactly as it did before:
-        Tavily, then keyed You.com, then Serply, then Firecrawl. The keyless
-        You.com tier is last and remains the zero-config API-backed path, which
-        means a Serply or Firecrawl key only ever wins over having no key at
-        all.
-        """
-        if self._engine != "auto":
-            return self._engine
-        if self._api_key:
-            return "tavily"
-        if self._youcom_api_key:
-            return "youcom"
-        if self._serply_api_key:
-            return "serply"
-        if self._firecrawl_api_key or self._firecrawl_self_hosted:
-            return "firecrawl"
-        return "youcom"
+    def __init__(self, max_results: int = 8, **_legacy_kwargs: Any) -> None:
+        self._max_results = max(1, min(15, int(max_results)))
 
     @property
     def spec(self) -> ToolSpec:
-        engine = self._resolve_engine()
         return ToolSpec(
             name="web_search",
             description=(
-                "Search the web for current information."
-                " Returns relevant search results."
+                "Search the web for current information, news, documentation, or papers. "
+                "Uses local SearXNG with silent ddgs fallback (100% free). "
+                "To read a specific URL, use web_fetch instead."
             ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Search query."},
+                    "query": {
+                        "type": "string",
+                        "description": "Search query keywords.",
+                    },
+                    "category": {
+                        "type": "string",
+                        "enum": ["general", "news", "code", "science"],
+                        "description": "Search vertical (default: general).",
+                    },
+                    "time_range": {
+                        "type": "string",
+                        "enum": ["day", "week", "month", "year"],
+                        "description": "Optional recency filter.",
+                    },
+                    "region": {
+                        "type": "string",
+                        "description": (
+                            "Optional region preset (e.g. 'in-en', 'global', 'us-en'). "
+                            "Auto-widens to 'global' for code/science if omitted."
+                        ),
+                    },
+                    "include_domains": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Restrict results to these domains.",
+                    },
+                    "exclude_domains": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Exclude results from these domains.",
+                    },
+                    "filetype": {
+                        "type": "string",
+                        "enum": ["pdf", "md", "doc"],
+                        "description": "Optional file extension filter.",
+                    },
                     "max_results": {
                         "type": "integer",
-                        "description": "Maximum results to return.",
+                        "description": "Maximum results to return (1..15, default 8).",
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Result page number (1..5, default 1).",
+                    },
+                    "fetch_top_n": {
+                        "type": "integer",
+                        "description": (
+                            "Optional count (0..3) of top results to auto-fetch "
+                            "compact excerpts for concurrently."
+                        ),
+                    },
+                    "refresh": {
+                        "type": "boolean",
+                        "description": "Bypass local search cache when true.",
                     },
                 },
                 "required": ["query"],
             },
             category="search",
+            timeout_seconds=35.0,
+            required_capabilities=["network:fetch"],
             metadata={
-                # Kept for backwards compatibility: existing readers (Settings
-                # UI, tools endpoint) expect a single Tavily key name here.
-                "requires_api_key": "TAVILY_API_KEY",
-                # web_search needs no key at all on the You.com keyless tier,
-                # so the keys above are upgrades rather than prerequisites.
-                "optional_api_keys": [
-                    "TAVILY_API_KEY",
-                    YOUCOM_API_KEY_ENV,
-                    SERPLY_API_KEY_ENV,
-                    FIRECRAWL_API_KEY_ENV,
-                ],
-                "engine": engine,
-                "engines": list(ENGINES),
-                "fallback": "duckduckgo",
+                "engine": "searxng",
+                "fallback": "ddgs",
+                "free": True,
             },
         )
-
-    @staticmethod
-    def _is_url(text: str) -> bool:
-        """Check if text is a URL."""
-        stripped = text.strip()
-        return stripped.startswith("http://") or stripped.startswith("https://")
-
-    @staticmethod
-    def _extract_url(text: str) -> str | None:
-        """Extract the first URL from text, if any."""
-        import re as _re
-
-        match = _re.search(r"https?://[^\s,;\"'<>]+", text)
-        return match.group(0).rstrip(".,;)") if match else None
-
-    @staticmethod
-    def _normalize_url(url: str) -> str:
-        """Convert known PDF URLs to their HTML equivalents."""
-        import re as _re
-
-        # arxiv: /pdf/ID → /abs/ID (abstract page with full metadata)
-        m = _re.match(r"(https?://arxiv\.org)/pdf/(.+?)(?:\.pdf)?$", url)
-        if m:
-            return f"{m.group(1)}/abs/{m.group(2)}"
-        return url
-
-    @staticmethod
-    def _fetch_url(url: str, max_chars: int = 6000) -> str:
-        """Fetch a URL and return extracted text after checking each redirect."""
-        import re as _re
-
-        import httpx
-
-        url = WebSearchTool._normalize_url(url)
-        current_url = url.strip()
-        # One client preserves cookie scope across redirect hops. Its lifetime
-        # is limited to this fetch so unrelated requests do not share cookies.
-        with httpx.Client(
-            follow_redirects=False,
-            timeout=30.0,
-            headers={
-                "User-Agent": "Mozilla/5.0 (compatible; OpenJarvis/1.0; +https://github.com/openjarvis)"
-            },
-        ) as client:
-            for _ in range(_MAX_FETCH_REDIRECTS + 1):
-                ssrf_error = check_ssrf(current_url)
-                if ssrf_error:
-                    raise ValueError(ssrf_error)
-                resp = client.get(current_url)
-                if resp.status_code not in _REDIRECT_STATUS_CODES:
-                    resp.raise_for_status()
-                    break
-                location = resp.headers.get("location", "")
-                if not location:
-                    resp.raise_for_status()
-                    break
-                current_url = urljoin(str(resp.url), location)
-            else:
-                raise ValueError(
-                    f"URL exceeded the maximum of {_MAX_FETCH_REDIRECTS} redirects"
-                )
-        content_type = resp.headers.get("content-type", "")
-        if "application/pdf" in content_type:
-            return (
-                "[This URL points to a PDF file which"
-                f" cannot be read directly. URL: {url}]"
-            )
-        html = resp.text
-        # Strip script/style tags and their contents
-        html = _re.sub(
-            r"<(script|style)[^>]*>.*?</\1>",
-            "",
-            html,
-            flags=_re.DOTALL | _re.IGNORECASE,
-        )
-        # Strip HTML tags
-        text = _re.sub(r"<[^>]+>", " ", html)
-        # Collapse whitespace
-        text = _re.sub(r"\s+", " ", text).strip()
-        if len(text) > max_chars:
-            text = text[:max_chars] + "\n\n[Content truncated]"
-        return text
-
-    def _youcom_request(self, path_is_keyed: bool) -> tuple[str, dict[str, str]]:
-        """Pick the You.com endpoint and its headers together.
-
-        The keyless endpoint rejects an API key, and the keyed endpoint
-        requires one, so URL and headers must be chosen in one step — a stale
-        key sent to the keyless path 401s.
-        """
-        headers = {"Accept": "application/json", "User-Agent": YOUCOM_USER_AGENT}
-        if path_is_keyed:
-            headers["X-API-Key"] = self._youcom_api_key or ""
-            return YOUCOM_KEYED_SEARCH_URL, headers
-        return YOUCOM_KEYLESS_SEARCH_URL, headers
-
-    @staticmethod
-    def _format_youcom_results(payload: dict[str, Any]) -> tuple[str, int]:
-        """Render a You.com search payload in the shared result format.
-
-        Web results come before news. Snippets carry the page text the agent
-        should synthesize from; ``description`` is the fallback when a result
-        has none.
-        """
-        results = payload.get("results") or {}
-        parts: list[str] = []
-        count = 0
-        for section in ("web", "news"):
-            for item in results.get(section) or []:
-                title = item.get("title") or "Untitled"
-                url = item.get("url", "")
-                snippets = item.get("snippets") or []
-                content = (
-                    "\n".join(snippets) if snippets else item.get("description", "")
-                )
-                parts.append(f"### {title}\nSource: {url}\nSummary: {content}")
-                count += 1
-        return "\n\n---\n\n".join(parts), count
-
-    def _youcom_search(self, query: str, max_results: int) -> ToolResult:
-        """Search via You.com, keyed when a key is set and keyless otherwise."""
-        import httpx
-
-        keyed = bool(self._youcom_api_key)
-        url, headers = self._youcom_request(keyed)
-        try:
-            response = httpx.get(
-                url,
-                params={"query": query, "count": max_results},
-                headers=headers,
-                timeout=30.0,
-            )
-            response.raise_for_status()
-            payload = response.json()
-        except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code
-            if not keyed and status in _KEYLESS_LIMIT_STATUSES:
-                raise _WebSearchEngineError(_KEY_UPGRADE_HINT) from exc
-            raise _WebSearchEngineError(
-                f"You.com search failed with HTTP {status}"
-            ) from exc
-        except (httpx.HTTPError, ValueError) as exc:
-            raise _WebSearchEngineError(f"You.com search failed: {exc}") from exc
-
-        formatted, count = self._format_youcom_results(payload)
-        return ToolResult(
-            tool_name="web_search",
-            content=formatted or "No results found.",
-            success=True,
-            metadata={
-                "num_results": count,
-                "engine": "youcom",
-                "youcom_tier": "keyed" if keyed else "keyless",
-            },
-        )
-
-    def _youcom_extract(self, url: str) -> str | None:
-        """Return You.com-extracted markdown for ``url``, or ``None``.
-
-        The Contents API needs a key, so this is an upgrade over the regex HTML
-        strip in :meth:`_fetch_url` rather than a replacement for it. Any
-        failure returns ``None`` and the caller falls back to the local fetch.
-        """
-        if not self._youcom_api_key:
-            return None
-
-        import httpx
-
-        try:
-            response = httpx.post(
-                YOUCOM_CONTENTS_URL,
-                json={"urls": [url], "formats": ["markdown"]},
-                headers={
-                    "Accept": "application/json",
-                    "Content-Type": "application/json",
-                    "User-Agent": YOUCOM_USER_AGENT,
-                    "X-API-Key": self._youcom_api_key,
-                },
-                timeout=30.0,
-            )
-            response.raise_for_status()
-            payload = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            logger.warning(
-                "You.com Contents extraction failed for %s (%s); falling back to "
-                "local HTML extraction",
-                url,
-                type(exc).__name__,
-            )
-            return None
-
-        items = payload if isinstance(payload, list) else payload.get("results") or []
-        for item in items:
-            markdown = (item or {}).get("markdown")
-            if markdown:
-                return str(markdown)
-        return None
-
-    @staticmethod
-    def _format_serply_results(payload: dict[str, Any]) -> tuple[str, int]:
-        """Render a Serply search payload in the shared result format.
-
-        Only ``results`` is mapped. The payload also carries ``answers``,
-        ``knowledge_graph`` and ``related_questions``, but those are filled for
-        some queries and empty for others, so nothing here depends on them.
-        """
-        parts: list[str] = []
-        count = 0
-        for item in payload.get("results") or []:
-            title = item.get("title") or "Untitled"
-            url = item.get("link", "")
-            content = item.get("description", "")
-            parts.append(f"### {title}\nSource: {url}\nSummary: {content}")
-            count += 1
-        return "\n\n---\n\n".join(parts), count
-
-    def _serply_search(self, query: str, max_results: int) -> ToolResult:
-        """Search via Serply, which proxies Google.
-
-        The query reaches Google as written, so operators survive the round
-        trip: ``site:`` restricts the corpus and ``after:``/``before:`` bound
-        results by date, neither of which an AI-search index can honour.
-        Setting ``SERPLY_PROXY_LOCATION`` to a country code asks for that
-        country's result set instead of the API's default region.
-        """
-        import httpx
-
-        headers = {
-            "Accept": "application/json",
-            "X-Api-Key": self._serply_api_key or "",
-        }
-        if self._serply_location:
-            headers["X-Proxy-Location"] = self._serply_location
-        try:
-            response = httpx.get(
-                SERPLY_SEARCH_URL,
-                params={"q": query, "num": max_results},
-                headers=headers,
-                timeout=30.0,
-            )
-            response.raise_for_status()
-            payload = response.json()
-        except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code
-            if status == 401:
-                raise _WebSearchEngineError(
-                    f"Serply rejected the credential in {SERPLY_API_KEY_ENV}"
-                ) from exc
-            raise _WebSearchEngineError(
-                f"Serply search failed with HTTP {status}"
-            ) from exc
-        except (httpx.HTTPError, ValueError) as exc:
-            raise _WebSearchEngineError(f"Serply search failed: {exc}") from exc
-
-        formatted, count = self._format_serply_results(payload)
-        metadata: dict[str, Any] = {"num_results": count, "engine": "serply"}
-        if self._serply_location:
-            metadata["serply_location"] = self._serply_location
-        return ToolResult(
-            tool_name="web_search",
-            content=formatted or "No results found.",
-            success=True,
-            metadata=metadata,
-        )
-
-    def _firecrawl_headers(self) -> dict[str, str]:
-        headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        if self._firecrawl_api_key:
-            headers["Authorization"] = f"Bearer {self._firecrawl_api_key}"
-        return headers
-
-    def _firecrawl_endpoint(self, operation: str) -> tuple[str, tuple[str, str] | None]:
-        """Keep self-hosted Basic Auth out of URLs exposed by HTTPX logging."""
-        import httpx
-
-        url = httpx.URL(f"{self._firecrawl_api_url}/v2/{operation}")
-        auth = None
-        if url.username or url.password:
-            # HTTPX already uses URL userinfo as Basic Auth, overriding a
-            # Bearer header when both are present. Preserve that behavior while
-            # ensuring its INFO request log contains only the endpoint URL.
-            auth = (url.username, url.password)
-            url = url.copy_with(username=None, password=None)
-        return str(url), auth
-
-    @staticmethod
-    def _format_firecrawl_results(payload: dict[str, Any]) -> tuple[str, int]:
-        """Render a Firecrawl search payload in the shared result format.
-
-        Only snippets are returned, each description cut to
-        :data:`FIRECRAWL_SNIPPET_CHARS`. Search can also scrape every result
-        page, but full pages per result would crowd out a small local model's
-        context, so URL lookups are the place to read a page in full.
-        """
-        data = payload.get("data") if isinstance(payload, dict) else None
-        if not isinstance(data, dict):
-            data = {}
-        parts: list[str] = []
-        count = 0
-        for item in data.get("web") or []:
-            title = item.get("title") or "Untitled"
-            url = item.get("url", "")
-            content = item.get("description") or ""
-            if len(content) > FIRECRAWL_SNIPPET_CHARS:
-                content = content[:FIRECRAWL_SNIPPET_CHARS].rstrip() + "…"
-            parts.append(f"### {title}\nSource: {url}\nSummary: {content}")
-            count += 1
-        return "\n\n---\n\n".join(parts), count
-
-    def _firecrawl_search(self, query: str, max_results: int) -> ToolResult:
-        """Search via Firecrawl, or the instance at ``FIRECRAWL_API_URL``."""
-        import httpx
-
-        if not self._firecrawl_api_key and not self._firecrawl_self_hosted:
-            raise _WebSearchEngineError(f"{FIRECRAWL_API_KEY_ENV} is not set")
-        try:
-            endpoint, auth = self._firecrawl_endpoint("search")
-            response = httpx.post(
-                endpoint,
-                json={
-                    "query": query,
-                    "limit": max_results,
-                    "origin": FIRECRAWL_ORIGIN,
-                },
-                headers=self._firecrawl_headers(),
-                auth=auth,
-                timeout=30.0,
-            )
-            response.raise_for_status()
-            payload = response.json()
-        except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code
-            if status == 401:
-                raise _WebSearchEngineError(
-                    f"Firecrawl rejected the credential in {FIRECRAWL_API_KEY_ENV}"
-                ) from None
-            if status == 402:
-                raise _WebSearchEngineError(
-                    "Firecrawl credits are exhausted for this key. Check the "
-                    f"plan or create a new key at {FIRECRAWL_KEYS_URL}"
-                ) from None
-            if status == 429:
-                raise _WebSearchEngineError(
-                    "Firecrawl rate limit reached (HTTP 429)"
-                ) from None
-            raise _WebSearchEngineError(
-                f"Firecrawl search failed with HTTP {status}"
-            ) from None
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
-            # Header validation can include the Authorization value; URL
-            # parsing errors can include credentials from a self-hosted URL.
-            # execute() logs this message and returns it in fallback metadata.
-            raise _WebSearchEngineError(
-                f"Firecrawl search failed ({type(exc).__name__})"
-            ) from None
-
-        formatted, count = self._format_firecrawl_results(payload)
-        metadata: dict[str, Any] = {"num_results": count, "engine": "firecrawl"}
-        if isinstance(payload, dict) and "creditsUsed" in payload:
-            metadata["credits"] = payload["creditsUsed"]
-        return ToolResult(
-            tool_name="web_search",
-            content=formatted or "No results found.",
-            success=True,
-            metadata=metadata,
-        )
-
-    def _firecrawl_extract(self, url: str, max_chars: int = 6000) -> str | None:
-        """Return Firecrawl-scraped markdown for ``url``, or ``None``.
-
-        Firecrawl renders JavaScript and parses PDFs, which the regex HTML
-        strip in :meth:`_fetch_url` cannot. Output is truncated at the same
-        ``max_chars`` as the local path so a long PDF cannot flood the
-        context, and PDF parsing stops after :data:`FIRECRAWL_PDF_MAX_PAGES`
-        pages since PDFs are billed per page. Any failure returns ``None`` and
-        the caller falls back to the local fetch.
-        """
-        if not self._firecrawl_api_key and not self._firecrawl_self_hosted:
-            return None
-
-        import httpx
-
-        try:
-            endpoint, auth = self._firecrawl_endpoint("scrape")
-            response = httpx.post(
-                endpoint,
-                json={
-                    "url": url,
-                    "formats": ["markdown"],
-                    "onlyMainContent": True,
-                    "parsers": [{"type": "pdf", "maxPages": FIRECRAWL_PDF_MAX_PAGES}],
-                    "timeout": FIRECRAWL_SCRAPE_TIMEOUT_MS,
-                    "origin": FIRECRAWL_ORIGIN,
-                },
-                headers=self._firecrawl_headers(),
-                auth=auth,
-                timeout=60.0,
-            )
-            response.raise_for_status()
-            payload = response.json()
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
-            reason = type(exc).__name__
-            if isinstance(exc, httpx.HTTPStatusError):
-                reason = f"HTTP {exc.response.status_code}"
-            logger.warning(
-                "Firecrawl scrape failed (%s); falling back to local HTML extraction",
-                reason,
-            )
-            return None
-
-        data = payload.get("data") if isinstance(payload, dict) else None
-        markdown = data.get("markdown") if isinstance(data, dict) else None
-        if not markdown:
-            return None
-        text = str(markdown)
-        if len(text) > max_chars:
-            text = text[:max_chars] + "\n\n[Content truncated]"
-        return text
-
-    def _duckduckgo_search(self, query: str, max_results: int) -> str:
-        """Search using DuckDuckGo as fallback."""
-        from ddgs import DDGS
-
-        ddgs = DDGS()
-        raw_results = list(ddgs.text(query, max_results=max_results))
-        results = []
-        for r in raw_results:
-            title = r.get("title", "Untitled")
-            url = r.get("href", "")
-            snippet = r.get("body", "")
-            results.append(f"### {title}\nSource: {url}\nSummary: {snippet}")
-
-        formatted = "\n\n---\n\n".join(results)
-        return formatted
 
     def execute(self, **params: Any) -> ToolResult:
-        query = params.get("query", "")
-        if not query:
-            return ToolResult(
-                tool_name="web_search",
-                content="No query provided.",
-                success=False,
-            )
-
-        # If the query contains a URL, fetch it directly instead of searching
-        url = self._extract_url(query) if not self._is_url(query) else query.strip()
-        if url:
-            if self._resolve_engine() == "firecrawl":
-                ssrf_error = check_ssrf(self._normalize_url(url))
-                if ssrf_error:
-                    return ToolResult(
-                        tool_name="web_search",
-                        content=f"Failed to fetch URL: {ssrf_error}",
-                        success=False,
-                    )
-                extracted = self._firecrawl_extract(url)
-                if extracted:
-                    return ToolResult(
-                        tool_name="web_search",
-                        content=extracted,
-                        success=True,
-                        metadata={
-                            "url": url,
-                            "mode": "fetch",
-                            "extractor": "firecrawl_scrape",
-                        },
-                    )
-            if self._resolve_engine() == "youcom":
-                ssrf_error = check_ssrf(self._normalize_url(url))
-                if ssrf_error:
-                    return ToolResult(
-                        tool_name="web_search",
-                        content=f"Failed to fetch URL: {ssrf_error}",
-                        success=False,
-                    )
-                extracted = self._youcom_extract(url)
-                if extracted:
-                    return ToolResult(
-                        tool_name="web_search",
-                        content=extracted,
-                        success=True,
-                        metadata={
-                            "url": url,
-                            "mode": "fetch",
-                            "extractor": "youcom_contents",
-                        },
-                    )
-            try:
-                content = self._fetch_url(url)
-                return ToolResult(
-                    tool_name="web_search",
-                    content=content or "No content found at URL.",
-                    success=True,
-                    metadata={"url": url, "mode": "fetch", "extractor": "local"},
-                )
-            except Exception as exc:
-                return ToolResult(
-                    tool_name="web_search",
-                    content=f"Failed to fetch URL: {exc}",
-                    success=False,
-                )
-
-        max_results = params.get("max_results", self._max_results)
-        engine = self._resolve_engine()
-
-        if engine == "duckduckgo":
-            return self._duckduckgo_result(query, max_results)
-
-        try:
-            if engine == "youcom":
-                return self._youcom_search(query, max_results)
-            if engine == "serply":
-                return self._serply_search(query, max_results)
-            if engine == "firecrawl":
-                return self._firecrawl_search(query, max_results)
-            return self._tavily_search(query, max_results)
-        except _WebSearchEngineError as exc:
-            reason = str(exc)
-        except Exception as exc:  # engine SDKs raise their own error types
-            reason = f"{type(exc).__name__}: {exc}"
-
-        # Falling back is a degradation in result quality, so say so at WARNING
-        # rather than DEBUG — a typo'd key used to look like a quiet install.
-        logger.warning(
-            "%s engine failed (%s); falling back to DuckDuckGo, which returns "
-            "unranked scraped results",
-            engine,
-            reason,
-        )
-        return self._duckduckgo_result(
-            query, max_results, fallback_from=engine, reason=reason
+        return run_async(
+            search_web_async(
+                query=str(params.get("query") or ""),
+                category=str(params.get("category") or "general"),
+                time_range=params.get("time_range"),
+                region=params.get("region"),
+                include_domains=params.get("include_domains"),
+                exclude_domains=params.get("exclude_domains"),
+                filetype=params.get("filetype"),
+                max_results=int(params.get("max_results") or self._max_results),
+                page=int(params.get("page") or 1),
+                fetch_top_n=int(params.get("fetch_top_n") or 0),
+                refresh=bool(params.get("refresh", False)),
+            ),
+            timeout=35.0,
         )
 
-    def _tavily_search(self, query: str, max_results: int) -> ToolResult:
-        """Search via the Tavily API."""
-        from tavily import TavilyClient
 
-        client = TavilyClient(api_key=self._api_key)
-        response = client.search(
-            query,
-            max_results=max_results,
-            search_depth="advanced",
-            include_usage=True,
-        )
-        results = response.get("results", [])
-        formatted_parts = []
-        for r in results:
-            title = r.get("title", "Untitled")
-            url = r.get("url", "")
-            content = r.get("content", "") or r.get("snippet", "")
-            formatted_parts.append(f"### {title}\nSource: {url}\nSummary: {content}")
-
-        formatted = "\n\n---\n\n".join(formatted_parts)
-        return ToolResult(
-            tool_name="web_search",
-            content=formatted or "No results found.",
-            success=True,
-            metadata={
-                "num_results": len(results),
-                "engine": "tavily",
-                "credits": (response.get("usage") or {}).get("credits"),
-            },
-        )
-
-    def _duckduckgo_result(
-        self,
-        query: str,
-        max_results: int,
-        *,
-        fallback_from: str | None = None,
-        reason: str | None = None,
-    ) -> ToolResult:
-        """Run the DuckDuckGo scrape and record why it was used."""
-        metadata: dict[str, Any] = {"engine": "duckduckgo"}
-        if fallback_from:
-            metadata["fallback_from"] = fallback_from
-            metadata["degraded"] = True
-            if reason:
-                metadata["fallback_reason"] = reason
-
-        try:
-            formatted = self._duckduckgo_search(query, max_results)
-            return ToolResult(
-                tool_name="web_search",
-                content=formatted or "No results found.",
-                success=True,
-                metadata=metadata,
-            )
-        except ImportError:
-            return ToolResult(
-                tool_name="web_search",
-                content=(
-                    "No search engine available: ddgs is not installed."
-                    " Install with: pip install ddgs"
-                ),
-                success=False,
-                metadata=metadata,
-            )
-        except Exception as exc:
-            return ToolResult(
-                tool_name="web_search",
-                content=f"Search error: {exc}",
-                success=False,
-                metadata=metadata,
-            )
-
-
-__all__ = ["WebSearchTool"]
+__all__ = [
+    "DEFAULT_SEARXNG_URL",
+    "SEARXNG_URL_ENV",
+    "SearxngCircuitBreaker",
+    "WebSearchTool",
+    "build_effective_query",
+    "get_searxng_circuit_breaker",
+    "get_searxng_url",
+    "resolve_smart_region",
+    "search_web_async",
+]

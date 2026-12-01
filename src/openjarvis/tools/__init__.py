@@ -19,6 +19,8 @@ _BUILTIN_TOOL_MODULES = (
     "llm_tool",
     "file_read",
     "web_search",
+    "web_fetch",
+    "save_web_page",
     "weather",
     "fx_macro",
     "code_interpreter",

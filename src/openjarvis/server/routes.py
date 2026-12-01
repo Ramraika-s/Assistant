@@ -792,6 +792,7 @@ def _prepare_request_agent(agent: Any, model: str) -> tuple[Any, bool]:
                     confirm_callback=getattr(executor, "_confirm_callback", None),
                     rate_limiter=getattr(executor, "_rate_limiter", None),
                 )
+                req_agent._executor._model_name = model or getattr(req_agent, "_model", "")
             except Exception:  # noqa: BLE001
                 req_agent._executor = copy.copy(executor)
 

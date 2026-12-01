@@ -1,28 +1,379 @@
-"""Browser automation tools — Playwright-based web interaction."""
+"""Browser automation tools & unified Camoufox manager for OpenJarvis.
+
+Provides:
+- ``CamoufoxManager``: async lazy singleton ``AsyncCamoufox`` pool for
+  ``web_fetch`` Tier 3 (``Semaphore(2)``, 120s idle auto-shutdown, crash
+  recovery, live settings fingerprint invalidation, Linux ``Xvfb``+``setpriv``
+  auto-detect, and ``page.route`` SSRF + blocked-domain guard).
+- ``_BrowserSession`` & the 5 interactive ``Browser*Tool`` classes (kept
+  backwards-compatible for ``browser_axtree.py`` and existing callers, backed
+  by ``Camoufox`` when installed with Playwright fallback and offline guards).
+"""
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import logging
+import shutil
+import sys
+import threading
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
+from openjarvis.security.ssrf import check_ssrf
+from openjarvis.tools._async_runtime import (
+    get_execution_context,
+    register_web_shutdown_hook,
+    schedule_web_task,
+)
 from openjarvis.tools._paths import resolve_allowed_dirs
 from openjarvis.tools._stubs import BaseTool, ToolSpec
+from openjarvis.tools.web_settings import (
+    WebSettings,
+    find_blocked_domain,
+    get_region_preset,
+    get_web_settings,
+    is_web_access_enabled,
+    register_settings_listener,
+)
+
+logger = logging.getLogger(__name__)
+
+_ABORTED_RESOURCE_TYPES = frozenset({"media", "font", "websocket"})
+_ALLOWED_ROUTE_SCHEMES = frozenset({"http", "https"})
+
+
+def detect_camoufox_headless() -> Any:
+    """Choose ``"virtual"`` on Linux only when both ``Xvfb`` and ``setpriv`` exist."""
+    if sys.platform == "linux" and shutil.which("Xvfb") and shutil.which("setpriv"):
+        return "virtual"
+    return True
+
+
+def _browser_fingerprint(settings: Optional[WebSettings] = None) -> Tuple[Optional[str], str]:
+    s = settings or get_web_settings()
+    locale = get_region_preset(s.default_region)["browser_locale"]
+    return (s.proxy_url, locale)
+
+
+def _offline_browser_error(tool_name: str) -> Optional[ToolResult]:
+    ctx = get_execution_context()
+    if not is_web_access_enabled(agent_id=ctx.agent_id):
+        return ToolResult(
+            tool_name=tool_name,
+            content=(
+                "Browser access is disabled because OpenJarvis (or this agent) "
+                "is currently in Offline mode."
+            ),
+            success=False,
+            metadata={"error": "offline_mode"},
+        )
+    return None
+
+
+class CamoufoxManager:
+    """Async lazy singleton Camoufox manager for Tier 3 ``web_fetch``."""
+
+    def __init__(
+        self,
+        *,
+        max_concurrency: int = 2,
+        idle_timeout_seconds: float = 120.0,
+    ) -> None:
+        self._max_concurrency = max(1, int(max_concurrency))
+        self._idle_timeout = float(idle_timeout_seconds)
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._lock: Optional[asyncio.Lock] = None
+        self._semaphore: Optional[asyncio.Semaphore] = None
+        self._cm: Any = None
+        self._browser: Any = None
+        self._fingerprint: Optional[Tuple[Optional[str], str]] = None
+        self._stale: bool = False
+        self._active_pages: int = 0
+        self._idle_task: Optional[asyncio.Task[None]] = None
+
+    def _ensure_primitives(self) -> tuple[asyncio.Lock, asyncio.Semaphore]:
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop or self._lock is None or self._semaphore is None:
+            self._loop = loop
+            self._lock = asyncio.Lock()
+            self._semaphore = asyncio.Semaphore(self._max_concurrency)
+        return self._lock, self._semaphore
+
+    def mark_stale(self) -> None:
+        """Mark warm browser stale so next acquire recycles it cleanly."""
+        self._stale = True
+
+    def _cancel_idle_timer(self) -> None:
+        if self._idle_task is not None and not self._idle_task.done():
+            self._idle_task.cancel()
+        self._idle_task = None
+
+    def _schedule_idle_timer(self) -> None:
+        self._cancel_idle_timer()
+        if self._idle_timeout <= 0 or self._browser is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _idle_watch() -> None:
+            try:
+                await asyncio.sleep(self._idle_timeout)
+                lock, _ = self._ensure_primitives()
+                async with lock:
+                    if self._active_pages == 0 and self._browser is not None:
+                        logger.info(
+                            "Shutting down idle Camoufox browser after %.0fs",
+                            self._idle_timeout,
+                        )
+                        await self._close_locked()
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.debug("Camoufox idle shutdown failed", exc_info=True)
+
+        self._idle_task = loop.create_task(_idle_watch())
+
+    async def _close_locked(self) -> None:
+        self._cancel_idle_timer()
+        cm = self._cm
+        browser = self._browser
+        self._cm = None
+        self._browser = None
+        self._fingerprint = None
+        self._stale = False
+        if cm is not None:
+            try:
+                await cm.__aexit__(None, None, None)
+            except Exception:
+                logger.debug("AsyncCamoufox __aexit__ failed", exc_info=True)
+        elif browser is not None:
+            try:
+                await browser.close()
+            except Exception:
+                logger.debug("Camoufox browser.close() failed", exc_info=True)
+
+    async def close(self) -> None:
+        """Close any running Camoufox browser instance immediately."""
+        if self._lock is None:
+            self._cm = None
+            self._browser = None
+            self._fingerprint = None
+            self._stale = False
+            return
+        async with self._lock:
+            await self._close_locked()
+
+    async def _launch_locked(self, settings: WebSettings) -> Any:
+        from camoufox.async_api import AsyncCamoufox
+
+        fingerprint = _browser_fingerprint(settings)
+        proxy_url, locale = fingerprint
+        launch_kwargs: dict[str, Any] = {
+            "headless": detect_camoufox_headless(),
+            "block_images": True,
+            "block_webrtc": True,
+            "locale": locale,
+            "geoip": bool(proxy_url),
+        }
+        if proxy_url:
+            launch_kwargs["proxy"] = {"server": proxy_url}
+
+        cm = AsyncCamoufox(**launch_kwargs)
+        browser = await cm.__aenter__()
+        self._cm = cm
+        self._browser = browser
+        self._fingerprint = fingerprint
+        self._stale = False
+        return browser
+
+    async def _acquire_browser(self, settings: WebSettings) -> Any:
+        lock, _ = self._ensure_primitives()
+        desired_fp = _browser_fingerprint(settings)
+        async with lock:
+            self._cancel_idle_timer()
+            if self._browser is not None:
+                is_connected = True
+                conn_fn = getattr(self._browser, "is_connected", None)
+                if callable(conn_fn):
+                    try:
+                        is_connected = bool(conn_fn())
+                    except Exception:
+                        is_connected = False
+                need_recycle = (
+                    not is_connected
+                    or self._stale
+                    or self._fingerprint != desired_fp
+                )
+                if need_recycle and self._active_pages == 0:
+                    await self._close_locked()
+            if self._browser is None:
+                await self._launch_locked(settings)
+            self._active_pages += 1
+            return self._browser
+
+    async def _release_browser(self, *, crashed: bool = False) -> None:
+        lock, _ = self._ensure_primitives()
+        async with lock:
+            self._active_pages = max(0, self._active_pages - 1)
+            if crashed and self._active_pages == 0:
+                await self._close_locked()
+            elif self._active_pages == 0:
+                if self._stale:
+                    await self._close_locked()
+                else:
+                    self._schedule_idle_timer()
+
+    async def fetch_rendered_html(
+        self,
+        url: str,
+        *,
+        timeout: float = 20.0,
+        blocked_domains: Optional[List[str]] = None,
+    ) -> tuple[str, str, int]:
+        """Render *url* in an isolated Camoufox context and return ``(html, final_url, status)``.
+
+        Enforces ``check_ssrf()`` and *blocked_domains* on the target URL and on
+        every subrequest/redirect via ``page.route("**/*", ...)``.
+        """
+        _, sem = self._ensure_primitives()
+        settings = get_web_settings()
+        effective_blocked = (
+            list(blocked_domains)
+            if blocked_domains is not None
+            else list(settings.blocked_domains)
+        )
+
+        async with sem:
+            last_exc: Optional[Exception] = None
+            for attempt in range(2):
+                browser = await self._acquire_browser(settings)
+                crashed = False
+                context = None
+                try:
+                    context = await browser.new_context()
+                    page = await context.new_page()
+
+                    async def _route_guard(route: Any) -> None:
+                        req = route.request
+                        req_url = str(getattr(req, "url", "") or "")
+                        res_type = str(getattr(req, "resource_type", "") or "").lower()
+                        if res_type in _ABORTED_RESOURCE_TYPES:
+                            await route.abort("blockedbyclient")
+                            return
+                        parsed = urlparse(req_url)
+                        scheme = (parsed.scheme or "").lower()
+                        if scheme not in _ALLOWED_ROUTE_SCHEMES:
+                            await route.abort("blockedbyclient")
+                            return
+                        if find_blocked_domain(req_url, effective_blocked):
+                            await route.abort("blockedbyclient")
+                            return
+                        ssrf_err = check_ssrf(req_url)
+                        if ssrf_err:
+                            await route.abort("blockedbyclient")
+                            return
+                        await route.continue_()
+
+                    await page.route("**/*", _route_guard)
+                    resp = await asyncio.wait_for(
+                        page.goto(url, wait_until="domcontentloaded", timeout=int(timeout * 1000)),
+                        timeout=timeout,
+                    )
+                    try:
+                        await asyncio.wait_for(
+                            page.wait_for_load_state("networkidle", timeout=4000),
+                            timeout=4.5,
+                        )
+                    except Exception:
+                        pass
+                    html = await asyncio.wait_for(page.content(), timeout=5.0)
+                    final_url = str(getattr(page, "url", "") or url)
+                    status = int(resp.status) if resp is not None and getattr(resp, "status", None) else 200
+                    return html, final_url, status
+                except Exception as exc:
+                    last_exc = exc
+                    msg = str(exc).lower()
+                    if attempt == 0 and any(
+                        tok in msg
+                        for tok in ("closed", "disconnected", "crashed", "target page")
+                    ):
+                        crashed = True
+                        continue
+                    raise
+                finally:
+                    if context is not None:
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                    await self._release_browser(crashed=crashed)
+            assert last_exc is not None
+            raise last_exc
+
+
+if "_camoufox_manager" not in globals():
+    _camoufox_manager = CamoufoxManager()
+    register_web_shutdown_hook(_camoufox_manager.close)
+
+
+def get_camoufox_manager() -> CamoufoxManager:
+    """Return the process-wide ``CamoufoxManager`` singleton."""
+    return _camoufox_manager
 
 
 class _BrowserSession:
-    """Manages a shared Playwright browser session (lazy init)."""
+    """Manages a shared sync browser session (lazy init) for interactive tools.
+
+    Backwards-compatible with ``browser_axtree.py`` and ``tests/tools/test_browser.py``.
+    Prefers Camoufox sync API when installed, falling back to Playwright Chromium.
+    """
 
     def __init__(self) -> None:
-        self._playwright = None
-        self._browser = None
-        self._page = None
+        self._playwright: Any = None
+        self._browser: Any = None
+        self._page: Any = None
+        self._cm: Any = None
+        self._fingerprint: Optional[Tuple[Optional[str], str]] = None
+        self._lock = threading.Lock()
 
     def _ensure_browser(self) -> None:
         if self._page is not None:
             return
+        settings = get_web_settings()
+        fingerprint = _browser_fingerprint(settings)
+        proxy_url, locale = fingerprint
+
+        # Try Camoufox sync API first
+        try:
+            from camoufox.sync_api import Camoufox
+
+            launch_kwargs: dict[str, Any] = {
+                "headless": detect_camoufox_headless(),
+                "block_images": True,
+                "block_webrtc": True,
+                "locale": locale,
+                "geoip": bool(proxy_url),
+            }
+            if proxy_url:
+                launch_kwargs["proxy"] = {"server": proxy_url}
+            self._cm = Camoufox(**launch_kwargs)
+            self._browser = self._cm.__enter__()
+            self._page = self._browser.new_page()
+            self._fingerprint = fingerprint
+            self._attach_sync_ssrf_route(self._page, settings)
+            return
+        except ImportError:
+            pass
+        except Exception as exc:
+            logger.debug("Camoufox sync launch failed; trying Playwright fallback: %s", exc)
+
         try:
             from playwright.sync_api import sync_playwright
         except ImportError:
@@ -32,6 +383,34 @@ class _BrowserSession:
         self._playwright = sync_playwright().start()
         self._browser = self._playwright.chromium.launch(headless=True)
         self._page = self._browser.new_page()
+        self._fingerprint = fingerprint
+        self._attach_sync_ssrf_route(self._page, settings)
+
+    @staticmethod
+    def _attach_sync_ssrf_route(page: Any, settings: WebSettings) -> None:
+        route_fn = getattr(page, "route", None)
+        if not callable(route_fn):
+            return
+
+        def _sync_guard(route: Any) -> None:
+            req = route.request
+            req_url = str(getattr(req, "url", "") or "")
+            parsed = urlparse(req_url)
+            if (parsed.scheme or "").lower() not in _ALLOWED_ROUTE_SCHEMES:
+                route.abort("blockedbyclient")
+                return
+            if find_blocked_domain(req_url, settings.blocked_domains):
+                route.abort("blockedbyclient")
+                return
+            if check_ssrf(req_url):
+                route.abort("blockedbyclient")
+                return
+            route.continue_()
+
+        try:
+            route_fn("**/*", _sync_guard)
+        except Exception:
+            pass
 
     @property
     def page(self):
@@ -39,14 +418,47 @@ class _BrowserSession:
         return self._page
 
     def close(self) -> None:
-        if self._browser:
-            self._browser.close()
+        if self._cm is not None:
+            try:
+                self._cm.__exit__(None, None, None)
+            except Exception:
+                pass
+        elif self._browser:
+            try:
+                self._browser.close()
+            except Exception:
+                pass
         if self._playwright:
-            self._playwright.stop()
-        self._playwright = self._browser = self._page = None
+            try:
+                self._playwright.stop()
+            except Exception:
+                pass
+        self._cm = None
+        self._playwright = None
+        self._browser = None
+        self._page = None
+        self._fingerprint = None
 
 
-_session = _BrowserSession()
+if "_session" not in globals():
+    _session = _BrowserSession()
+
+
+def _on_web_settings_changed(old: WebSettings, new: WebSettings) -> None:
+    """React live when Global Offline, proxy_url, or default_region changes."""
+    old_fp = _browser_fingerprint(old)
+    new_fp = _browser_fingerprint(new)
+    if not new.online_enabled:
+        schedule_web_task(_camoufox_manager.close())
+        _session.close()
+    elif old_fp != new_fp:
+        _camoufox_manager.mark_stale()
+        _session.close()
+
+
+if "_SETTINGS_LISTENER_REGISTERED" not in globals():
+    _SETTINGS_LISTENER_REGISTERED = True
+    register_settings_listener(_on_web_settings_changed)
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +503,9 @@ class BrowserNavigateTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
+        offline = _offline_browser_error("browser_navigate")
+        if offline is not None:
+            return offline
         url = params.get("url", "")
         if not url:
             return ToolResult(
@@ -227,6 +642,9 @@ class BrowserClickTool(BaseTool):
     ) | frozenset(_ORDINALS)
 
     def execute(self, **params: Any) -> ToolResult:
+        offline = _offline_browser_error("browser_click")
+        if offline is not None:
+            return offline
         # Models routinely name this param `target`, `text`, `element` or
         # `query` instead of `selector`; rejecting those costs the whole
         # workflow, so accept the common aliases.
@@ -428,6 +846,9 @@ class BrowserTypeTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
+        offline = _offline_browser_error("browser_type")
+        if offline is not None:
+            return offline
         selector = params.get("selector", "")
         text = params.get("text", "")
 
@@ -519,6 +940,9 @@ class BrowserScreenshotTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
+        offline = _offline_browser_error("browser_screenshot")
+        if offline is not None:
+            return offline
         path = params.get("path")
         full_page = params.get("full_page", False)
 
@@ -638,6 +1062,9 @@ class BrowserExtractTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
+        offline = _offline_browser_error("browser_extract")
+        if offline is not None:
+            return offline
         selector = params.get("selector", "body")
         extract_type = params.get("extract_type", "text")
 
@@ -736,4 +1163,7 @@ __all__ = [
     "BrowserTypeTool",
     "BrowserScreenshotTool",
     "BrowserExtractTool",
+    "CamoufoxManager",
+    "detect_camoufox_headless",
+    "get_camoufox_manager",
 ]

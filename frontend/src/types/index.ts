@@ -35,6 +35,16 @@ export interface ToolCallEndEvent {
 
 // --- Chat Types ---
 
+export interface WebSourceItem {
+  title: string;
+  url: string;
+  domain?: string;
+  snippet?: string;
+  published_date?: string;
+  engine?: string;
+  tier?: string;
+}
+
 export interface ToolCallInfo {
   id: string;
   tool: string;
@@ -42,6 +52,7 @@ export interface ToolCallInfo {
   status: 'running' | 'success' | 'error';
   result?: string;
   latency?: number;
+  metadata?: Record<string, unknown>;
 }
 
 export interface TokenUsage {

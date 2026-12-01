@@ -126,6 +126,8 @@ class ResolvedAgentTools:
     advertised_specs: list[dict[str, Any]] = field(default_factory=list)
     mcp_clients: list[Any] = field(default_factory=list)
     owned_resources: list[Any] = field(default_factory=list, repr=False)
+    agent_id: str | None = field(default=None, repr=False)
+    agent_config: dict[str, Any] | None = field(default=None, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
     _finalizer: weakref.finalize = field(init=False, repr=False)
 
@@ -144,6 +146,8 @@ class ResolvedAgentTools:
 
     @property
     def openai_specs(self) -> list[dict[str, Any]]:
+        from openjarvis.tools.web_settings import should_hide_tool
+
         specs: list[dict[str, Any]] = []
         seen: set[str] = set()
         advertised = self.advertised_specs
@@ -152,6 +156,10 @@ class ResolvedAgentTools:
         for spec in advertised:
             name = _spec_name(spec)
             if name and name in seen:
+                continue
+            if name and should_hide_tool(
+                name, agent_id=self.agent_id, agent_config=self.agent_config
+            ):
                 continue
             specs.append(spec)
             if name:
@@ -206,11 +214,17 @@ def ensure_registries_populated() -> None:
                     pass
 
     if not ToolRegistry.keys():
+        _skip_reload = (
+            "_stubs",
+            "agent_tools",
+            "_async_runtime",
+            "_web_security",
+            "web_settings",
+            "web_cache",
+        )
         for module_name in list(sys.modules):
-            if (
-                module_name.startswith("openjarvis.tools.")
-                and not module_name.endswith("_stubs")
-                and not module_name.endswith("agent_tools")
+            if module_name.startswith("openjarvis.tools.") and not any(
+                module_name.endswith(s) for s in _skip_reload
             ):
                 try:
                     importlib.reload(sys.modules[module_name])
@@ -467,6 +481,8 @@ def resolve_agent_tools(
         advertised_specs=advertised_specs,
         mcp_clients=list(mcp_clients) if use_mcp else [],
         owned_resources=owned_resources,
+        agent_id=str(agent_record.get("id") or "") or None,
+        agent_config=dict(config) if isinstance(config, Mapping) else None,
     )
 
 

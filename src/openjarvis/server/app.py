@@ -78,6 +78,48 @@ def _run_one_time_migrations() -> None:
         done["purge_zero_energy_telemetry_v1"] = True
         changed = True
 
+    # Enable web_search, web_fetch, and save_web_page on existing non-archived managed agents
+    if not done.get("enable_web_tools_v1"):
+        agents_db = state_dir / "agents.db"
+        if agents_db.is_file():
+            try:
+                import sqlite3
+
+                con = sqlite3.connect(str(agents_db))
+                try:
+                    rows = con.execute(
+                        "SELECT id, config_json FROM managed_agents WHERE status != 'archived'"
+                    ).fetchall()
+                    for ag_id, cfg_raw in rows:
+                        try:
+                            cfg = json.loads(cfg_raw) if cfg_raw else {}
+                        except Exception:
+                            continue
+                        if not isinstance(cfg, dict):
+                            continue
+                        tools_list = cfg.get("tools")
+                        if not isinstance(tools_list, list):
+                            continue
+                        updated = False
+                        for wt in ("web_search", "web_fetch", "save_web_page"):
+                            if wt not in tools_list:
+                                tools_list.append(wt)
+                                updated = True
+                        if updated:
+                            cfg["tools"] = tools_list
+                            con.execute(
+                                "UPDATE managed_agents SET config_json = ? WHERE id = ?",
+                                (json.dumps(cfg), ag_id),
+                            )
+                    con.commit()
+                finally:
+                    con.close()
+                logger.info("One-time migration: enabled web tools on existing managed agents")
+            except Exception as exc:
+                logger.debug("agents.db enable_web_tools_v1 skipped: %s", exc)
+        done["enable_web_tools_v1"] = True
+        changed = True
+
     if changed:
         try:
             state_dir.mkdir(parents=True, exist_ok=True)
@@ -404,6 +446,13 @@ def create_app(
         except Exception:
             logger.debug("Retrieval daemons shutdown failed", exc_info=True)
 
+        try:
+            from openjarvis.tools._async_runtime import shutdown_web_runtime
+
+            shutdown_web_runtime()
+        except Exception:
+            logger.debug("Web runtime / Camoufox shutdown failed", exc_info=True)
+
     app = FastAPI(
         title="OpenJarvis API",
         description="OpenAI-compatible API server for OpenJarvis",
@@ -553,6 +602,9 @@ def create_app(
     from openjarvis.server.assistant_routes import router as assistant_router
 
     app.include_router(assistant_router)
+    from openjarvis.server.web_routes import web_router
+
+    app.include_router(web_router)
     include_all_routes(app)
 
     # Restore persisted channel bindings from database on startup

@@ -35,7 +35,7 @@ _SCHEMA_DESCRIPTION = (
     "Table: knowledge_chunks\n"
     "Columns: id, content, source, doc_type, doc_id, title, author, "
     "participants, timestamp, thread_id, url, metadata, chunk_index, "
-    "created_at, deleted_at (NULL for active rows)"
+    "collection, tainted, created_at, deleted_at (NULL for active rows)"
 )
 
 

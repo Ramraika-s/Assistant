@@ -46,6 +46,8 @@ def _format_source_label(raw_source: str, store_kind: str) -> str:
         return "HackerNews"
     if "upload" in low or "file" in low:
         return "Upload"
+    if low == "web" or "web_captures" in low:
+        return "Web Capture (Untrusted)"
     if store_kind == "memory":
         return f"Memory ({src})" if len(src) <= 32 else "Memory"
     return src.capitalize() if len(src) <= 32 else src[:32]

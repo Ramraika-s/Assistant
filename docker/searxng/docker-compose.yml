@@ -1,0 +1,18 @@
+services:
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: openjarvis-searxng
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8888:8080"
+    environment:
+      # Optional override for server.secret_key in settings.yml; empty leaves settings.yml untouched.
+      - SEARXNG_SECRET=${SEARXNG_SECRET:-}
+    volumes:
+      - ./settings.yml:/etc/searxng/settings.yml:ro,Z
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

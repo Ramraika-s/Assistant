@@ -70,6 +70,10 @@ class ScanChunksTool(BaseTool):
                         "type": "string",
                         "description": "Only chunks before this ISO timestamp.",
                     },
+                    "collection": {
+                        "type": "string",
+                        "description": "Optional collection filter (e.g. 'web_captures').",
+                    },
                     "max_chunks": {
                         "type": "integer",
                         "description": (
@@ -102,6 +106,7 @@ class ScanChunksTool(BaseTool):
         doc_type: str = params.get("doc_type", "")
         since: str = params.get("since", "")
         until: str = params.get("until", "")
+        collection: str = params.get("collection", "")
         max_chunks: int = int(params.get("max_chunks", _DEFAULT_MAX_CHUNKS))
         batch_size: int = _DEFAULT_BATCH_SIZE
 
@@ -120,6 +125,9 @@ class ScanChunksTool(BaseTool):
         if until:
             where_clauses.append("timestamp <= ?")
             sql_params.append(until)
+        if collection:
+            where_clauses.append("collection = ?")
+            sql_params.append(collection)
 
         where = ""
         if where_clauses:

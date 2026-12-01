@@ -1100,6 +1100,9 @@ async def _stream_managed_agent(
                             "success": result.success,
                             "latency": _tool_latency_ms,
                             "result": result.content or "",
+                            "metadata": dr_agent._executor._json_safe_metadata(
+                                result.metadata
+                            ),
                         }
                     )
                     return result
@@ -1236,6 +1239,7 @@ async def _stream_managed_agent(
                                 "success": bool(event.get("success", False)),
                                 "latency": float(event.get("latency", 0.0)),
                                 "result": event.get("result", ""),
+                                "metadata": event.get("metadata") or {},
                             }
                         )
                         yield f"event: tool_call_end\ndata: {_end_payload}\n\n"
@@ -1334,6 +1338,7 @@ async def _stream_managed_agent(
         rate_limiter=getattr(app_state, "rate_limiter", None),
         agent_id=agent_id,
     )
+    stream_tool_executor._model_name = model
     # The executor is request-local, but the conversation is not: seed taint
     # from replayed history so data returned by a tool in an earlier request
     # remains protected in this turn.
@@ -1423,13 +1428,22 @@ async def _stream_managed_agent(
             tool_call_fragments: Dict[int, Dict[str, Any]] = {}
             current_finish_reason = None
 
+            # Refresh advertised tools per turn so live Online/Offline toggles
+            # omit web/browser tools immediately on the very next turn.
+            turn_stream_kwargs = dict(stream_kwargs)
+            live_specs = resolved_toolkit.openai_specs
+            if live_specs:
+                turn_stream_kwargs["tools"] = live_specs
+            else:
+                turn_stream_kwargs.pop("tools", None)
+
             try:
                 async for chunk in engine.stream_full(
                     messages_for_llm,
                     model=model,
                     temperature=temperature,
                     max_tokens=max_tokens,
-                    **stream_kwargs,
+                    **turn_stream_kwargs,
                 ):
                     # Stream content tokens immediately to the client
                     if chunk.content:
@@ -1530,6 +1544,7 @@ async def _stream_managed_agent(
                         logger.warning("Log tool_call failed: %s", _tc_exc)
                     tool_start_ms = _time.monotonic() * 1000
 
+                    tool_result_meta: Dict[str, Any] = {}
                     try:
                         if tool_name in resolved_by_name:
                             result = stream_tool_executor.execute(
@@ -1541,6 +1556,9 @@ async def _stream_managed_agent(
                             )
                             tool_result_content = result.content
                             tool_succeeded = bool(result.success)
+                            tool_result_meta = stream_tool_executor._json_safe_metadata(
+                                result.metadata
+                            )
                         else:
                             logger.warning(
                                 "Tool '%s' was not included in the resolved toolkit",
@@ -1589,6 +1607,7 @@ async def _stream_managed_agent(
                             "success": tool_succeeded,
                             "latency": tool_latency_ms,
                             "result": tool_result_content,
+                            "metadata": tool_result_meta,
                         }
                     )
                     yield f"event: tool_call_end\ndata: {_end_payload}\n\n"

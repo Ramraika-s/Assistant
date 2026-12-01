@@ -244,6 +244,7 @@ class TwoStageRetriever:
         author: str = "",
         since: str = "",
         until: str = "",
+        collection: str = "",
     ) -> List[RetrievalResult]:
         """Run the two-stage retrieval pipeline.
 
@@ -284,6 +285,8 @@ class TwoStageRetriever:
             filter_kwargs["since"] = since
         if until:
             filter_kwargs["until"] = until
+        if collection:
+            filter_kwargs["collection"] = collection
 
         # Stage 1: BM25 recall
         candidates = self._store.retrieve(query, top_k=stage1_k, **filter_kwargs)

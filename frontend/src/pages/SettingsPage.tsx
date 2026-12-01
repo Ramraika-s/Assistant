@@ -14,6 +14,7 @@ import {
 import { useAppStore, type ThemeMode } from '../lib/store';
 import { deviceTimeZone, listTimeZones, resolveTimeZone, utcOffsetLabel } from '../lib/timezone';
 import { isEmbedOnlyModel, isCloudModelId, inferModelProvider } from '../lib/model-capabilities';
+import { WebAccessSection } from '../components/Settings/WebAccessSection';
 import {
   checkHealth,
   fetchSpeechHealth,
@@ -850,12 +851,8 @@ export function SettingsPage() {
             ))}
           </Section>
 
-          {/* Tools */}
-          <Section title="Tools">
-            <SettingRow label="Web Search" description="Tavily key for web search tool">
-              <ToolApiKeyInput keyName="TAVILY_API_KEY" placeholder="tvly-..." toolName="web_search" />
-            </SettingRow>
-          </Section>
+          {/* Web & Internet Access */}
+          <WebAccessSection />
 
           {/* Memory & Retrieval */}
           <Section title="Memory & Retrieval">

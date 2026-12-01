@@ -64,6 +64,8 @@ _V1_COLUMNS: List[tuple[str, str]] = [
     ("content_hash", "TEXT NOT NULL DEFAULT ''"),
     ("deleted_at", "REAL"),
     ("last_synced", "REAL NOT NULL DEFAULT 0"),
+    ("collection", "TEXT NOT NULL DEFAULT ''"),
+    ("tainted", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 _CREATE_FTS_TABLE = """
@@ -106,6 +108,8 @@ CREATE INDEX IF NOT EXISTS idx_kc_thread_id     ON knowledge_chunks(thread_id);
 CREATE INDEX IF NOT EXISTS idx_kc_doc_id        ON knowledge_chunks(doc_id);
 CREATE INDEX IF NOT EXISTS idx_kc_source_id     ON knowledge_chunks(source_id);
 CREATE INDEX IF NOT EXISTS idx_kc_content_hash  ON knowledge_chunks(content_hash);
+CREATE INDEX IF NOT EXISTS idx_kc_collection    ON knowledge_chunks(collection);
+CREATE INDEX IF NOT EXISTS idx_kc_tainted       ON knowledge_chunks(tainted);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_kc_natural_key
     ON knowledge_chunks(source, source_id, chunk_index)
     WHERE source_id != '';
@@ -236,6 +240,8 @@ class KnowledgeStore(MemoryBackend):
         embedding: Optional[bytes] = None,
         embedding_model_version: str = "",
         last_synced: Optional[Union[datetime, str, float]] = None,
+        collection: str = "",
+        tainted: bool = False,
     ) -> str:
         """Persist a content chunk and return its unique chunk id.
 
@@ -271,6 +277,10 @@ class KnowledgeStore(MemoryBackend):
         combined_meta["chunk_index"] = chunk_index
         combined_meta["content_hash"] = content_hash
         combined_meta["embedding_model_version"] = embedding_model_version
+        if collection:
+            combined_meta["collection"] = collection
+        if tainted:
+            combined_meta["tainted"] = True
 
         meta_json = json.dumps(combined_meta)
 
@@ -280,8 +290,8 @@ class KnowledgeStore(MemoryBackend):
                 (id, doc_id, content, source, source_id, doc_type, title, author,
                  participants, participants_raw, timestamp, thread_id, channel,
                  url, metadata, chunk_index, embedding, embedding_model_version,
-                 content_hash, last_synced, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 content_hash, last_synced, created_at, collection, tainted)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 chunk_id,
@@ -305,6 +315,8 @@ class KnowledgeStore(MemoryBackend):
                 content_hash,
                 last_synced_epoch,
                 time.time(),
+                collection or "",
+                1 if tainted else 0,
             ),
         )
         self._conn.commit()
@@ -347,6 +359,8 @@ class KnowledgeStore(MemoryBackend):
         author: Optional[str] = None,
         since: Optional[Union[datetime, str]] = None,
         until: Optional[Union[datetime, str]] = None,
+        collection: Optional[str] = None,
+        exclude_tainted: bool = False,
         **kwargs: Any,
     ) -> List[RetrievalResult]:
         """Search using FTS5 BM25 with optional column filters.
@@ -409,6 +423,12 @@ class KnowledgeStore(MemoryBackend):
         if until_str:
             filters.append("kc.timestamp <= ?")
             params.append(until_str)
+        collection_val = _clean_str(collection)
+        if collection_val is not None:
+            filters.append("kc.collection = ?")
+            params.append(collection_val)
+        if exclude_tainted:
+            filters.append("kc.tainted = 0")
 
         # Always exclude tombstoned rows.
         filters.append("kc.deleted_at IS NULL")
@@ -511,6 +531,26 @@ class KnowledgeStore(MemoryBackend):
         )
         self._conn.commit()
         return cur.rowcount > 0
+
+    def delete_by_source_and_source_id(self, source: str, source_id: str) -> int:
+        """Delete all chunks matching *(source, source_id)* and return rows removed."""
+        cur = self._conn.execute(
+            "DELETE FROM knowledge_chunks WHERE source = ? AND source_id = ?",
+            (source, source_id),
+        )
+        self._conn.commit()
+        return int(cur.rowcount)
+
+    def get_content_hash_by_source_id(
+        self, source: str, source_id: str
+    ) -> Optional[str]:
+        """Return stored ``content_hash`` for *(source, source_id)* if present."""
+        row = self._conn.execute(
+            "SELECT content_hash FROM knowledge_chunks "
+            "WHERE source = ? AND source_id = ? AND deleted_at IS NULL LIMIT 1",
+            (source, source_id),
+        ).fetchone()
+        return str(row[0]) if row and row[0] else None
 
     def delete_by_source(self, source: str) -> int:
         """Delete all chunks with the given *source*. Returns the count removed.

@@ -1,0 +1,51 @@
+# SearXNG configuration for OpenJarvis local metasearch (127.0.0.1 only).
+# Permissions MUST remain 0644 so SearXNG container UID 977 can read it.
+use_default_settings: true
+
+general:
+  instance_name: "OpenJarvis SearXNG"
+  enable_metrics: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "en-IN"
+  formats:
+    - html
+    - json
+
+server:
+  # Real generated 64-hex-char key (never leave the default "ultrasecretkey").
+  # Can be overridden via SEARXNG_SECRET in docker-compose.yml environment.
+  secret_key: "31e594d150861df01dd5458c2707d9e3cd333d5bedc48f3428001ebb9e412979"
+  limiter: false
+  image_proxy: false
+  method: "GET"
+
+outgoing:
+  request_timeout: 4.0
+  max_request_timeout: 8.0
+  pool_connections: 100
+  pool_maxsize: 20
+
+engines:
+  - name: duckduckgo
+    disabled: false
+  - name: bing
+    disabled: false
+  - name: brave
+    disabled: false
+  - name: google
+    disabled: false
+  - name: wikipedia
+    disabled: false
+  - name: github
+    disabled: false
+  - name: stackoverflow
+    disabled: false
+  - name: arxiv
+    disabled: false
+  - name: semantic scholar
+    disabled: false
+  - name: mdn
+    disabled: false

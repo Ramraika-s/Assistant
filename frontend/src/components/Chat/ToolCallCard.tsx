@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useState, useMemo } from 'react';
 import { ChevronDown, ChevronRight, Loader2, CheckCircle2, XCircle } from 'lucide-react';
 import type { ToolCallInfo } from '../../types';
 import { serializeToolCallArguments } from '../../lib/tool-call';
+import { WebSourceCards, extractWebSourcesFromToolCall } from './WebSourceCards';
 
 interface Props {
   toolCall: ToolCallInfo;
@@ -40,6 +41,7 @@ export function ToolCallCard({ toolCall }: Props) {
   // the TypeScript contract, so normalize again at the final render boundary.
   const argumentsText = serializeToolCallArguments(toolCall.arguments);
   const preview = previewArgs(argumentsText);
+  const webSources = useMemo(() => extractWebSourcesFromToolCall(toolCall), [toolCall]);
 
   return (
     <div
@@ -157,6 +159,17 @@ export function ToolCallCard({ toolCall }: Props) {
               </pre>
             </div>
           )}
+        </div>
+      )}
+      {webSources.length > 0 && (
+        <div
+          className="px-2.5 pb-2"
+          style={{
+            borderTop: '1px solid var(--color-border-subtle, var(--color-border))',
+            fontFamily: 'inherit',
+          }}
+        >
+          <WebSourceCards sources={webSources} compact />
         </div>
       )}
     </div>

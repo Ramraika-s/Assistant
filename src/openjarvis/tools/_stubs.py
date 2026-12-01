@@ -548,11 +548,38 @@ class ToolExecutor:
                 },
             )
 
-        # Execute with timeout
+        # Execute with timeout (propagating agent_id + model_name via contextvars)
         timeout = tool.spec.timeout_seconds or self._default_timeout
         # perf_counter: time.time() is ~16 ms on Windows; fast tools read as 0 s.
         t0 = time.perf_counter()
-        future = _TOOL_RUNNER.submit(tool.execute, **params)
+        _exec_fn = tool.execute
+        try:
+            import contextvars as _cv
+
+            from openjarvis.tools._async_runtime import (
+                EXECUTION_CONTEXT,
+                ToolExecutionContext,
+            )
+
+            _ctx_token = EXECUTION_CONTEXT.set(
+                ToolExecutionContext(
+                    agent_id=self._agent_id or None,
+                    model_name=getattr(self, "_model_name", None) or None,
+                )
+            )
+            try:
+                _copied_ctx = _cv.copy_context()
+            finally:
+                EXECUTION_CONTEXT.reset(_ctx_token)
+
+            def _run_with_ctx(**_kw: Any) -> ToolResult:
+                return _copied_ctx.run(tool.execute, **_kw)
+
+            _exec_fn = _run_with_ctx
+        except Exception:
+            _exec_fn = tool.execute
+
+        future = _TOOL_RUNNER.submit(_exec_fn, **params)
         try:
             if future is None:
                 result = ToolResult(
@@ -718,12 +745,24 @@ class ToolExecutor:
         return safe
 
     def available_tools(self) -> List[ToolSpec]:
-        """Return specs for all available tools."""
-        return [t.spec for t in self._tools.values()]
+        """Return specs for all available tools (hiding online tools when offline)."""
+        from openjarvis.tools.web_settings import should_hide_tool
+
+        return [
+            t.spec
+            for t in self._tools.values()
+            if not should_hide_tool(t.spec.name, agent_id=self._agent_id or None)
+        ]
 
     def get_openai_tools(self) -> List[Dict[str, Any]]:
-        """Return tools in OpenAI function-calling format."""
-        return [t.to_openai_function() for t in self._tools.values()]
+        """Return tools in OpenAI function-calling format (hiding online tools when offline)."""
+        from openjarvis.tools.web_settings import should_hide_tool
+
+        return [
+            t.to_openai_function()
+            for t in self._tools.values()
+            if not should_hide_tool(t.spec.name, agent_id=self._agent_id or None)
+        ]
 
 
 def build_tool_descriptions(
@@ -731,6 +770,7 @@ def build_tool_descriptions(
     *,
     include_category: bool = True,
     include_cost: bool = False,
+    agent_id: Optional[str] = None,
 ) -> str:
     """Build rich text descriptions from a list of tools.
 
@@ -758,10 +798,13 @@ def build_tool_descriptions(
     from openjarvis.tools.description_loader import (
         get_tool_description_override,
     )
+    from openjarvis.tools.web_settings import should_hide_tool
 
     sections: list[str] = []
     for t in tools:
         s = t.spec
+        if should_hide_tool(s.name, agent_id=agent_id):
+            continue
         desc = get_tool_description_override(s.name) or s.description
         lines = [f"### {s.name}", desc]
 

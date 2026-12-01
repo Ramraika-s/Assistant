@@ -1561,6 +1561,7 @@ function stepToToolCall(
           ? JSON.stringify(out)
           : '';
   const args = input.args;
+  const stepMeta = (step as { metadata?: unknown }).metadata;
   return {
     id: `step-${idx}`,
     tool: input.tool || step.step_type || 'step',
@@ -1569,6 +1570,7 @@ function stepToToolCall(
     status: 'success',
     result,
     latency: step.duration ? step.duration * 1000 : undefined,
+    metadata: stepMeta && typeof stepMeta === 'object' ? (stepMeta as Record<string, unknown>) : undefined,
   };
 }
 
@@ -1704,6 +1706,10 @@ function InteractTab({ agentId, agentStatus, onRunStateChange }: { agentId: stri
                       typeof data.latency === 'number'
                         ? data.latency * 1000
                         : it.tool.latency,
+                    metadata:
+                      data.metadata && typeof data.metadata === 'object'
+                        ? (data.metadata as Record<string, unknown>)
+                        : it.tool.metadata,
                   },
                 };
                 break;

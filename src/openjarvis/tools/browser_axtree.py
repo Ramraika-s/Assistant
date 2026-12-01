@@ -53,6 +53,20 @@ class BrowserAXTreeTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
+        from openjarvis.tools._async_runtime import get_execution_context
+        from openjarvis.tools.web_settings import is_web_access_enabled
+
+        if not is_web_access_enabled(agent_id=get_execution_context().agent_id):
+            return ToolResult(
+                tool_name="browser_axtree",
+                content=(
+                    "Browser access is disabled because OpenJarvis (or this agent) "
+                    "is currently in Offline mode."
+                ),
+                success=False,
+                metadata={"error": "offline_mode"},
+            )
+
         max_depth = params.get("max_depth", 10)
 
         try:

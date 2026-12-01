@@ -440,8 +440,8 @@ class OrchestratorAgent(ToolUsingAgent):
             system_prompt=self._system_prompt,
         )
 
-        # Get OpenAI-format tool definitions
-        openai_tools = self._executor.get_openai_tools() if self._tools else []
+        if self._executor is not None:
+            self._executor._model_name = self._model
 
         all_tool_results: list[ToolResult] = []
         turns = 0
@@ -453,6 +453,10 @@ class OrchestratorAgent(ToolUsingAgent):
 
             if self._loop_guard:
                 messages = self._loop_guard.compress_context(messages)
+
+            # Refresh OpenAI-format tool definitions per turn so live Online/Offline
+            # toggles take effect immediately on the next LLM turn.
+            openai_tools = self._executor.get_openai_tools() if self._tools else []
 
             # Build generate kwargs
             gen_kwargs: dict[str, Any] = {}

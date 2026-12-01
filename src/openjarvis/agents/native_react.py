@@ -231,8 +231,12 @@ class NativeReActAgent(ToolUsingAgent):
     ) -> AgentResult:
         self._emit_turn_start(input)
 
+        if self._executor is not None:
+            self._executor._model_name = self._model
+
         # Build system prompt with rich tool descriptions
-        tool_desc = build_tool_descriptions(self._tools)
+        _agent_id = getattr(self._executor, "_agent_id", None) or None
+        tool_desc = build_tool_descriptions(self._tools, agent_id=_agent_id)
         # Plan 2B I3: render optimized few-shot skill examples as a section
         # before the tool descriptions. Empty string when not present.
         if self._skill_few_shot_examples:
