@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from openjarvis.core._network import endpoint_is_local_network
+from openjarvis.core.model_capabilities import is_non_chat_model
 from openjarvis.core.registry import EngineRegistry
 from openjarvis.core.types import Message
 from openjarvis.engine._base import (
@@ -117,6 +118,7 @@ class NIMEngine(InferenceEngine):
         self._timeout = timeout
         self._cached_remote_models: Optional[List[str]] = None
         self._cached_remote_at: float = 0.0
+        self._unavailable_models: set[str] = set()
         self._async_client: Optional[httpx.AsyncClient] = None
         self._async_client_loop: Optional[asyncio.AbstractEventLoop] = None
         self._client = httpx.Client(
@@ -147,6 +149,90 @@ class NIMEngine(InferenceEngine):
             headers["Authorization"] = f"Bearer {key}"
         return headers
 
+    @staticmethod
+    def _extract_error_detail(resp: httpx.Response) -> str:
+        """Extract a concise human-readable error detail from a NIM HTTP error."""
+        try:
+            data = resp.json()
+            if isinstance(data, dict):
+                detail = data.get("detail")
+                if isinstance(detail, str) and detail.strip():
+                    return " ".join(detail.split())[:240]
+                err = data.get("error")
+                if isinstance(err, dict):
+                    msg = err.get("message") or err.get("detail")
+                    if isinstance(msg, str) and msg.strip():
+                        return " ".join(msg.split())[:240]
+                elif isinstance(err, str) and err.strip():
+                    return " ".join(err.split())[:240]
+                msg = data.get("message") or data.get("title")
+                if isinstance(msg, str) and msg.strip():
+                    return " ".join(msg.split())[:240]
+        except Exception:
+            pass
+        try:
+            text = " ".join(resp.text.split())
+            return text[:240]
+        except Exception:
+            return ""
+
+    def _raise_for_status(self, resp: httpx.Response, *, model: str) -> None:
+        """Raise a clear error for non-2xx NIM responses and record unavailable models."""
+        if not resp.is_error:
+            return
+        status = resp.status_code
+        if status in (502, 503, 504):
+            raise EngineConnectionError(
+                f"NIM engine at {self._host} returned {status}"
+            )
+        detail = self._extract_error_detail(resp)
+        detail_suffix = f": {detail}" if detail else ""
+        lower_detail = detail.lower()
+        unavailable = getattr(self, "_unavailable_models", None)
+
+        if status == 404:
+            if self.is_cloud and unavailable is not None:
+                unavailable.add(model)
+            if "not found for account" in lower_detail:
+                msg = (
+                    f"NVIDIA NIM model '{model}' is not enabled for your API "
+                    f"key/account (404{detail_suffix}). Switch to another model "
+                    f"or verify access on build.nvidia.com."
+                )
+            else:
+                msg = (
+                    f"NVIDIA NIM model '{model}' is unavailable on "
+                    f"{self._host}{self._api_prefix}/chat/completions "
+                    f"(404{detail_suffix}). This model may not support chat "
+                    f"completions or may be retired — switch to a chat-capable model."
+                )
+        elif status == 410:
+            if self.is_cloud and unavailable is not None:
+                unavailable.add(model)
+            msg = (
+                f"NVIDIA NIM model '{model}' has reached end of life "
+                f"(410 Gone{detail_suffix}). Switch to another model."
+            )
+        elif status in (401, 403):
+            msg = (
+                f"NVIDIA NIM authentication failed for model '{model}' "
+                f"({status}{detail_suffix}). Check NIM_API_KEY or NIM_MODEL_KEYS."
+            )
+        elif status == 422:
+            if self.is_cloud and unavailable is not None and "extraction" in lower_detail:
+                unavailable.add(model)
+            msg = (
+                f"NVIDIA NIM model '{model}' rejected the chat request "
+                f"(422{detail_suffix}). This model may not support standard chat completions."
+            )
+        else:
+            reason = resp.reason_phrase or "Error"
+            msg = (
+                f"NVIDIA NIM request failed for model '{model}' "
+                f"({status} {reason}{detail_suffix})."
+            )
+        raise httpx.HTTPStatusError(msg, request=resp.request, response=resp)
+
     def generate(
         self,
         messages: Sequence[Message],
@@ -171,17 +257,11 @@ class NIMEngine(InferenceEngine):
             resp = self._client.post(
                 url, json=payload, headers=self._get_headers(model)
             )
-            resp.raise_for_status()
+            self._raise_for_status(resp, model=model)
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise EngineConnectionError(
                 f"NIM engine not reachable at {self._host}"
             ) from exc
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code in (502, 503, 504):
-                raise EngineConnectionError(
-                    f"NIM engine at {self._host} returned {exc.response.status_code}"
-                ) from exc
-            raise
         data = resp.json()
         choices = data.get("choices", [])
         if not choices:
@@ -248,7 +328,9 @@ class NIMEngine(InferenceEngine):
                 json=payload,
                 headers=self._get_headers(model),
             ) as resp:
-                resp.raise_for_status()
+                if resp.is_error:
+                    await resp.aread()
+                    self._raise_for_status(resp, model=model)
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -270,12 +352,6 @@ class NIMEngine(InferenceEngine):
             raise EngineConnectionError(
                 f"NIM engine not reachable at {self._host}"
             ) from exc
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code in (502, 503, 504):
-                raise EngineConnectionError(
-                    f"NIM engine at {self._host} returned {exc.response.status_code}"
-                ) from exc
-            raise
 
     async def stream_full(
         self,
@@ -308,7 +384,9 @@ class NIMEngine(InferenceEngine):
                 json=payload,
                 headers=self._get_headers(model),
             ) as resp:
-                resp.raise_for_status()
+                if resp.is_error:
+                    await resp.aread()
+                    self._raise_for_status(resp, model=model)
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -342,12 +420,6 @@ class NIMEngine(InferenceEngine):
             raise EngineConnectionError(
                 f"NIM engine not reachable at {self._host}"
             ) from exc
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code in (502, 503, 504):
-                raise EngineConnectionError(
-                    f"NIM engine at {self._host} returned {exc.response.status_code}"
-                ) from exc
-            raise
 
     def list_models(self) -> List[str]:
         configured = list_configured_nim_models()
@@ -385,6 +457,16 @@ class NIMEngine(InferenceEngine):
                 if cached is None:
                     return configured
                 remote = cached
+
+        unavailable = getattr(self, "_unavailable_models", set())
+        if self.is_cloud:
+            remote = [
+                mid
+                for mid in remote
+                if not is_non_chat_model(mid) and mid not in unavailable
+            ]
+        elif unavailable:
+            remote = [mid for mid in remote if mid not in unavailable]
 
         if not configured:
             return remote

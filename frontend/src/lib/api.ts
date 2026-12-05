@@ -1,4 +1,5 @@
 import type { ModelInfo, SavingsData, ServerInfo } from '../types';
+import { isNonChatModel } from './model-capabilities';
 import { serializeToolCallArguments } from './tool-call';
 import { timeZoneHeaders } from './timezone';
 
@@ -1576,10 +1577,12 @@ export async function fetchAllAvailableModels(): Promise<ModelInfo[]> {
   const localModels: string[] = assistant?.local?.models ?? [];
   const localSet = new Set(localModels);
   for (const m of baseModels) {
+    if (isNonChatModel(m.id)) continue;
     const owner = localSet.has(m.id) ? 'llamacpp' : m.owned_by;
     byId.set(m.id, { ...m, owned_by: owner });
   }
   for (const id of localModels) {
+    if (isNonChatModel(id)) continue;
     if (!byId.has(id)) {
       byId.set(id, { id, object: 'model', created: 0, owned_by: 'llamacpp' });
     }
@@ -1587,6 +1590,7 @@ export async function fetchAllAvailableModels(): Promise<ModelInfo[]> {
   const cloudModels: string[] = assistant?.cloud?.models ?? [];
   const cloudOwners: Record<string, string> = assistant?.cloud?.model_owners ?? {};
   for (const id of cloudModels) {
+    if (isNonChatModel(id)) continue;
     if (!byId.has(id)) {
       byId.set(id, {
         id,

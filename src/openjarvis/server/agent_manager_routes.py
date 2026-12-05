@@ -22,7 +22,7 @@ from openjarvis.agents.tool_resolver import (
 from openjarvis.agents.tool_resolver import (
     ensure_registries_populated as _ensure_registries_populated,
 )
-from openjarvis.server.model_capabilities import is_embed_only_model
+from openjarvis.server.model_capabilities import is_non_chat_model
 
 try:
     from fastapi import APIRouter, HTTPException, Request
@@ -357,17 +357,17 @@ def _pick_recommended_model(
     Embedding-only models (nomic-embed-text, etc.) are excluded — they return
     HTTP 400 "does not support chat" when used as the generation model.
     """
-    if configured and configured in model_ids and not is_embed_only_model(configured):
+    if configured and configured in model_ids and not is_non_chat_model(configured):
         return {"model": configured, "reason": "Configured default model"}
     local = [
         m
         for m in model_ids
         if not any(m.startswith(p) for p in _CLOUD_PREFIXES)
-        and not is_embed_only_model(m)
+        and not is_non_chat_model(m)
     ]
     if not local:
-        # Fall back to any non-cloud model, still skipping embedders.
-        local = [m for m in model_ids if not is_embed_only_model(m)]
+        # Fall back to any non-cloud model, still skipping non-chat models.
+        local = [m for m in model_ids if not is_non_chat_model(m)]
     if not local:
         # Never recommend an embed-only model — chat would 400.
         return {

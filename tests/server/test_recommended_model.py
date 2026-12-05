@@ -92,6 +92,29 @@ def test_is_embed_only_model():
 
 
 @pytest.mark.skipif(not HAS_FASTAPI, reason="fastapi not installed")
+def test_is_non_chat_model():
+    from openjarvis.server.model_capabilities import is_non_chat_model
+
+    assert is_non_chat_model("bigcode/starcoder2-15b")
+    assert is_non_chat_model("fastino/gliner2-pii")
+    assert is_non_chat_model("nvidia/embed-qa-4")
+    assert is_non_chat_model("nvidia/nemotron-3.5-embed-8b")
+    assert is_non_chat_model("nvidia/nvclip")
+    assert is_non_chat_model("nvidia/ai-synthetic-video-detector")
+    assert is_non_chat_model("nvidia/llama-3.1-nemoguard-8b-topic-control")
+    assert is_non_chat_model("nvidia/llama-3.1-nemotron-safety-guard-8b-v3")
+    assert is_non_chat_model("nvidia/nemotron-3.5-content-safety")
+    assert is_non_chat_model("nvidia/riva-translate-4b-instruct-v2")
+    assert is_non_chat_model("snowflake/arctic-embed-l")
+
+    assert not is_non_chat_model("minimaxai/minimax-m3.1-flash")
+    assert not is_non_chat_model("mistralai/mistral-large-4-1t-a52b")
+    assert not is_non_chat_model("nvidia/nemotron-3.5-bolt-e4b")
+    assert not is_non_chat_model("Huihui-Qwen3.5-4B-abliterated.Q5_K_M.gguf")
+    assert not is_non_chat_model("deepseek-ai/deepseek-r1")
+
+
+@pytest.mark.skipif(not HAS_FASTAPI, reason="fastapi not installed")
 def test_recommended_model_prefers_configured_model():
     """The server's configured model wins over the size heuristic.
 

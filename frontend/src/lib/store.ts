@@ -26,7 +26,7 @@ import {
   deleteServerConversation,
   appendServerMessage,
 } from './api';
-import { isEmbedOnlyModel } from './model-capabilities';
+import { isNonChatModel } from './model-capabilities';
 import { splitThinkTags } from './message-text';
 import { serializeToolCallArguments } from './tool-call';
 
@@ -397,7 +397,7 @@ export const useAppStore = create<AppState>((set, get) => {
             messages: fullConv.messages,
             conversations: mapped.map((c) => (c.id === fullConv.id ? fullConv : c)),
           });
-          if (fullConv.model) {
+          if (fullConv.model && !isNonChatModel(fullConv.model)) {
             set({ selectedModel: fullConv.model });
           }
         } else {
@@ -793,7 +793,7 @@ export const useAppStore = create<AppState>((set, get) => {
       set({
         activeId: id,
         messages: conv ? conv.messages : [],
-        ...(conv?.model ? { selectedModel: conv.model } : {}),
+        ...(conv?.model && !isNonChatModel(conv.model) ? { selectedModel: conv.model } : {}),
       });
       getServerConversation(id)
         .then((full) => {
@@ -802,7 +802,7 @@ export const useAppStore = create<AppState>((set, get) => {
           set((s) => ({
             messages: mapped.messages,
             conversations: s.conversations.map((c) => (c.id === id ? mapped : c)),
-            ...(mapped.model ? { selectedModel: mapped.model } : {}),
+            ...(mapped.model && !isNonChatModel(mapped.model) ? { selectedModel: mapped.model } : {}),
           }));
         })
         .catch(() => { });
@@ -956,21 +956,21 @@ export const useAppStore = create<AppState>((set, get) => {
 
     setModels: (models: ModelInfo[]) =>
       set((state) => {
-        // Ollama returns embed-only models (e.g. nomic-embed-text) in the
-        // same list as chat models. Auto-picking models[0] selected the
-        // embedder and every chat failed with HTTP 400 "does not support
-        // chat". Prefer a real chat model for selection / fallback.
-        const chatModels = models.filter((m) => !isEmbedOnlyModel(m.id));
+        // Engines like Ollama and NVIDIA NIM can advertise embedders and
+        // non-chat models (e.g. starcoder2, gliner2-pii, guardrails) in the
+        // same catalog as chat models. Auto-picking them fails on chat
+        // completions with HTTP 400/404/422. Prefer a real chat model.
+        const chatModels = models.filter((m) => !isNonChatModel(m.id));
         const preferred =
           (state.settings.defaultModel &&
             chatModels.some((m) => m.id === state.settings.defaultModel) &&
             state.settings.defaultModel) ||
           chatModels[0]?.id ||
-          models.find((m) => !isEmbedOnlyModel(m.id))?.id ||
+          models.find((m) => !isNonChatModel(m.id))?.id ||
           '';
 
         const currentIsBad =
-          !!state.selectedModel && isEmbedOnlyModel(state.selectedModel);
+          !!state.selectedModel && isNonChatModel(state.selectedModel);
         const currentMissing =
           !!state.selectedModel &&
           !models.some((m) => m.id === state.selectedModel);

@@ -219,3 +219,124 @@ class TestCloudReporting:
         monkeypatch.setenv("NIM_HOST", "http://localhost:9000")
 
         assert NIMEngine().is_cloud is False
+
+
+def test_list_models_filters_non_chat_models_on_cloud_nim(
+    respx_mock, monkeypatch
+) -> None:
+    monkeypatch.setenv("NIM_API_KEY", "nvapi-global-test")
+    monkeypatch.delenv("NIM_MODEL_KEYS", raising=False)
+    respx_mock.get(f"{_HOST}/v1/models").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "bigcode/starcoder2-15b"},
+                    {"id": "fastino/gliner2-pii"},
+                    {"id": "minimaxai/minimax-m3.1-flash"},
+                    {"id": "nvidia/ai-synthetic-video-detector"},
+                    {"id": "nvidia/embed-qa-4"},
+                    {"id": "nvidia/llama-3.1-nemoguard-8b-topic-control"},
+                    {"id": "nvidia/nemotron-3.5-bolt-e4b"},
+                    {"id": "nvidia/nemotron-3.5-embed-8b"},
+                    {"id": "nvidia/nvclip"},
+                    {"id": "nvidia/riva-translate-4b-instruct-v2"},
+                    {"id": "snowflake/arctic-embed-l"},
+                ]
+            },
+        )
+    )
+    engine = NIMEngine(host=_HOST)
+    try:
+        models = engine.list_models()
+        assert models == [
+            "minimaxai/minimax-m3.1-flash",
+            "nvidia/nemotron-3.5-bolt-e4b",
+        ]
+    finally:
+        engine.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_full_404_surfaces_detail_and_evicts_model(
+    respx_mock, monkeypatch
+) -> None:
+    monkeypatch.setenv("NIM_API_KEY", "nvapi-global-test")
+    monkeypatch.delenv("NIM_MODEL_KEYS", raising=False)
+    respx_mock.get(f"{_HOST}/v1/models").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "google/gemma-3-12b-it"},
+                    {"id": "nvidia/nemotron-3.5-bolt-e4b"},
+                ]
+            },
+        )
+    )
+    respx_mock.post(_CHAT_URL).mock(
+        return_value=httpx.Response(
+            404,
+            json={
+                "status": 404,
+                "title": "Not Found",
+                "detail": "Function 'abc': Not found for account 'acct'",
+            },
+        )
+    )
+    engine = NIMEngine(host=_HOST)
+    try:
+        assert engine.list_models() == [
+            "google/gemma-3-12b-it",
+            "nvidia/nemotron-3.5-bolt-e4b",
+        ]
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            async for _ in engine.stream_full(
+                _message(), model="google/gemma-3-12b-it"
+            ):
+                pass
+        assert exc_info.value.response.status_code == 404
+        assert "google/gemma-3-12b-it" in str(exc_info.value)
+        assert "not enabled for your API key/account" in str(exc_info.value)
+        # Cached list_models immediately drops the unavailable model
+        assert engine.list_models() == ["nvidia/nemotron-3.5-bolt-e4b"]
+    finally:
+        engine.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_full_404_plain_text_and_410_gone_messages(
+    respx_mock, monkeypatch
+) -> None:
+    monkeypatch.setenv("NIM_API_KEY", "nvapi-global-test")
+    monkeypatch.delenv("NIM_MODEL_KEYS", raising=False)
+    engine = NIMEngine(host=_HOST)
+    try:
+        respx_mock.post(_CHAT_URL).mock(
+            return_value=httpx.Response(404, text="404 page not found\n")
+        )
+        with pytest.raises(httpx.HTTPStatusError) as exc_404:
+            async for _ in engine.stream_full(
+                _message(), model="bigcode/starcoder2-15b"
+            ):
+                pass
+        assert exc_404.value.response.status_code == 404
+        assert "bigcode/starcoder2-15b" in str(exc_404.value)
+        assert "chat-capable model" in str(exc_404.value)
+
+        respx_mock.post(_CHAT_URL).mock(
+            return_value=httpx.Response(
+                410,
+                json={"detail": "Model reached end of life"},
+            )
+        )
+        with pytest.raises(httpx.HTTPStatusError) as exc_410:
+            async for _ in engine.stream_full(
+                _message(), model="meta/llama-3.1-8b-instruct"
+            ):
+                pass
+        assert exc_410.value.response.status_code == 410
+        assert "meta/llama-3.1-8b-instruct" in str(exc_410.value)
+        assert "end of life" in str(exc_410.value)
+    finally:
+        engine.close()

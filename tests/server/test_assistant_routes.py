@@ -466,3 +466,53 @@ def test_think_tag_splitter_handles_partial_boundaries() -> None:
     tokens = "".join(t for k, t in events if k == "token")
     assert reasoning == "planning"
     assert tokens == "Final answer"
+
+
+def test_list_assistant_models_filters_non_chat_nim_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NIM_API_KEY", "nvapi-test-key")
+    monkeypatch.setenv("NIM_MODEL_KEYS", "{}")
+
+    llamacpp_engine = _make_fake_engine("llamacpp", ["local.gguf"])
+    nim_engine = _make_fake_engine(
+        "nim",
+        [
+            "bigcode/starcoder2-15b",
+            "fastino/gliner2-pii",
+            "nvidia/nemotron-3.5-embed-8b",
+            "nvidia/nemotron-3.5-bolt-e4b",
+            "minimaxai/minimax-m3.1-flash",
+        ],
+    )
+    multi = MultiEngine([("llamacpp", llamacpp_engine), ("nim", nim_engine)])
+    app = create_app(multi, "local.gguf", engine_name="multi")
+    client = TestClient(app, base_url="http://localhost")
+
+    fake_launcher = MagicMock()
+    fake_launcher.status.return_value = {
+        "running": True,
+        "host": "http://127.0.0.1:8080",
+        "active_model": "local.gguf",
+        "context_preset": "medium",
+        "context_tokens": 8192,
+        "idle_seconds": 5.0,
+        "idle_timeout_seconds": 600,
+        "available_models": ["local.gguf"],
+    }
+
+    with patch(
+        "openjarvis.server.assistant_routes.get_llamacpp_launcher",
+        return_value=fake_launcher,
+    ):
+        resp = client.get("/v1/assistant/models")
+
+    assert resp.status_code == 200
+    nim_models = resp.json()["cloud"]["providers"]["nim"]["models"]
+    assert nim_models == [
+        "nvidia/nemotron-3.5-bolt-e4b",
+        "minimaxai/minimax-m3.1-flash",
+    ]
+    assert "bigcode/starcoder2-15b" not in resp.json()["cloud"]["models"]
+    assert "fastino/gliner2-pii" not in resp.json()["cloud"]["models"]
+    assert "nvidia/nemotron-3.5-embed-8b" not in resp.json()["cloud"]["models"]

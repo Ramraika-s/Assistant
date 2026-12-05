@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from openjarvis.core.model_capabilities import is_non_chat_model
 from openjarvis.engine.llamacpp_launcher import (
     CONTEXT_PRESETS,
     get_llamacpp_launcher,
@@ -454,19 +455,44 @@ async def list_assistant_models(request: Request) -> Dict[str, Any]:
     # Include live discovered NIM models (e.g. when global NIM_API_KEY is used
     # without per-model NIM_MODEL_KEYS entries).
     try:
+        import asyncio
+
         from openjarvis.engine.multi import MultiEngine
 
         outer = getattr(request.app.state, "engine", None)
         _, _, inner = _unwrap_engine(outer)
         discovered_nim: List[str] = []
         if isinstance(inner, MultiEngine):
-            if not inner._model_key_map:
-                inner._refresh_map()
-            discovered_nim = [
-                mid for mid, key in inner._model_key_map.items() if key == "nim"
-            ]
+            nim_eng = next(
+                (eng for key, eng in inner._engines if key == "nim"), None
+            )
+            if nim_eng is not None:
+                discovered_nim = [
+                    str(m)
+                    for m in (
+                        await asyncio.wait_for(
+                            asyncio.to_thread(nim_eng.list_models), timeout=4.5
+                        )
+                        or []
+                    )
+                ]
+            else:
+                if not inner._model_key_map:
+                    inner._refresh_map()
+                discovered_nim = [
+                    mid for mid, key in inner._model_key_map.items() if key == "nim"
+                ]
         elif getattr(inner, "engine_id", "") == "nim":
-            discovered_nim = [str(m) for m in (inner.list_models() or [])]
+            discovered_nim = [
+                str(m)
+                for m in (
+                    await asyncio.wait_for(
+                        asyncio.to_thread(inner.list_models), timeout=4.5
+                    )
+                    or []
+                )
+            ]
+        discovered_nim = [m for m in discovered_nim if not is_non_chat_model(m)]
         if discovered_nim and "nim" in providers:
             existing_nim = providers["nim"]["models"]
             seen_nim = set(existing_nim)

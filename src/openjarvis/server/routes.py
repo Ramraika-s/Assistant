@@ -16,7 +16,7 @@ from fastapi.responses import StreamingResponse
 
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.types import Message, Role, ToolCall
-from openjarvis.server.model_capabilities import is_embed_only_model
+from openjarvis.server.model_capabilities import is_non_chat_model
 from openjarvis.server.models import (
     ChatCompletionChunk,
     ChatCompletionRequest,
@@ -1681,10 +1681,10 @@ async def list_models(request: Request) -> ModelListResponse:
     if not model_ids:
         model_ids = await list_local_models()
 
-    # Keep embed-only models out of the chat model picker. They still work for
-    # memory/retrieval via the embedder path; putting them in /v1/models made
-    # the UI auto-select nomic-embed-text and fail every generation with 400.
-    model_ids = [m for m in model_ids if not is_embed_only_model(m)]
+    # Keep embed-only and non-chat models (e.g. NIM starcoder/gliner/guardrails)
+    # out of the chat model picker so the UI never selects a model that fails
+    # on /v1/chat/completions with 400/404/422.
+    model_ids = [m for m in model_ids if not is_non_chat_model(m)]
 
     # Put the server's configured model first. The web UI auto-selects
     # chatModels[0] when it has no stored preference, so without this the

@@ -61,4 +61,18 @@ describe('setModels', () => {
 
     expect(useAppStore.getState().selectedModel).toBe('qwen3.5:4b');
   });
+
+  it('replaces non-chat NIM models like starcoder2 and gliner2-pii with a chat model', async () => {
+    const { useAppStore } = await import('./store');
+    useAppStore.getState().setSelectedModel('bigcode/starcoder2-15b');
+
+    useAppStore.getState().setModels([
+      model('bigcode/starcoder2-15b'),
+      model('fastino/gliner2-pii'),
+      model('nvidia/nemotron-3.5-embed-8b'),
+      model('nvidia/nemotron-3.5-bolt-e4b'),
+    ]);
+
+    expect(useAppStore.getState().selectedModel).toBe('nvidia/nemotron-3.5-bolt-e4b');
+  });
 });
